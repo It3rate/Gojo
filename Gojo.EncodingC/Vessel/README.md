@@ -11,6 +11,7 @@ A compact, label-free physical encoding format and standalone C# reference runti
 
 ## Layout
 - [`format_spec.md`](format_spec.md) — Complete, self-contained `VESSEL-3` mechanical grammar and semantics.
+- [`perspective_and_synthesis.md`](perspective_and_synthesis.md) — Distilled design principles (focus cursor, Swap Test, trolley split, carrier-optional encoding, fragment retrieval) and 4-stage roadmap for upcoming `Vessel` / `EncodingC` synthesis.
 - **C# Reference Runtime & xUnit Suite (`Gojo.EncodingC.Vessel`):**
   - [`VesselWords.cs`](VesselWords.cs) — 4-state ODV side words, 4-bit supports, and `OdvAddMask`/`Agree` matching `Sides.cs` & `Odv.cs`.
   - [`VesselModel.cs`](VesselModel.cs) — Strongly-typed AST/model and `VesselParser` (including Markdown ```` ```vessel ```` block extraction).
