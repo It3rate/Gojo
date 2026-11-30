@@ -280,8 +280,8 @@ public static partial class VesselEdits
                     if (CheckRef(m, refs[r]) is { } why) return Refuse(out refusal, why);
                 }
                 var th = 1;
-                if (a.Length == 4 && (!VesselText.TryParseInt(a[3], out th) || th < 1))
-                    return Refuse(out refusal, $"bad join threshold '{a[3]}'");
+                if (a.Length == 4 && (!VesselText.TryParseInt(a[3], out th) || th is not (1 or 2)))
+                    return Refuse(out refusal, $"bad join threshold '{a[3]}' (expected 1 or 2)");
                 return () => m.Joins.Add(new VesselJoin(refs[0], refs[1], refs[2], th));
             }
             case "goal":

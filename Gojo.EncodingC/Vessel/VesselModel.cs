@@ -359,6 +359,8 @@ public static partial class VesselParser
                 case "A":
                 {
                     var th = t.Length > 4 ? int.Parse(t[4]) : 1;
+                    if (th is not (1 or 2))
+                        throw new FormatException($"Join threshold must be 1 (exact) or 2 (detection) in '{raw}'.");
                     m.Joins.Add(new VesselJoin(ParseRef(t[1]), ParseRef(t[2]), ParseRef(t[3]), th));
                     break;
                 }
