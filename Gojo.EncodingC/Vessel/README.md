@@ -13,6 +13,7 @@ A compact, label-free physical encoding format and standalone C# reference runti
 - [`format_spec.md`](format_spec.md) — Complete, self-contained `VESSEL-3` mechanical grammar and semantics.
 - [`composition_guide.md`](composition_guide.md) — Synthesized development guide on generating fundamental primitive libraries, port-based composition & multi-port stitching, decomposition, and code-grounded `EncodingC` / `VESSEL-3` audit (all 15 embedded `VESSEL-3` blocks verified by `VesselTests`).
 - [`primitives_catalog.md`](primitives_catalog.md) — Canonical, encoding-free master catalog of **193 atomic structural primitives** across 13 families, deduplicated from 345 verified primitives generated independently by Claude (101), Codex (104), and Antigravity (140).
+- [`summarize_composition_guide_assessment.md`](summarize_composition_guide_assessment.md) — Master 3-agent cross-reviewed assessment of `summarize-composition-guide.md` (summary, pros/cons, Adopt/Defer/Reject verdicts, and fit with our existing layered architecture).
 - [`perspective_and_synthesis.md`](perspective_and_synthesis.md) — Distilled design principles (focus cursor, Swap Test, trolley split, carrier-optional encoding, fragment retrieval) and 4-stage roadmap for upcoming `Vessel` / `EncodingC` synthesis.
 - **C# Reference Runtime & xUnit Suite (`Gojo.EncodingC.Vessel`):**
   - [`VesselWords.cs`](VesselWords.cs) — 4-state ODV side words, 4-bit supports, and `OdvAddMask`/`Agree` matching `Sides.cs` & `Odv.cs`.
