@@ -18,8 +18,11 @@ A compact, label-free physical encoding format and standalone C# reference runti
 - **C# Reference Runtime & xUnit Suite (`Gojo.EncodingC.Vessel`):**
   - [`VesselWords.cs`](VesselWords.cs) — 4-state ODV side words, 4-bit supports, and `OdvAddMask`/`Agree` matching `Sides.cs` & `Odv.cs`.
   - [`VesselModel.cs`](VesselModel.cs) — Strongly-typed AST/model and `VesselParser` (including Markdown ```` ```vessel ```` block extraction).
-  - [`VesselRuntime.cs`](VesselRuntime.cs) — `VesselMachine`, lockstep `VesselWorld` (one-taker proxy cells, reoriented sockets, Propp rotors), `VesselEdits`, and `VesselVerifier` (renumbering, reorientation, accounting, and agreement checks).
-  - [`VesselTests.cs`](VesselTests.cs) — 27 xUnit conformance & regression tests covering `Sides.Agree` 64-triple parity, all 20 blind examples, T+1 edits, and boundary laws.
+  - [`VesselRuntime.cs`](VesselRuntime.cs) — `VesselMachine`, lockstep `VesselWorld` (one-taker proxy cells, formal unbound `C ?`/`K ?` slots, reoriented sockets, Propp rotors), and `VesselVerifier` (renumbering, signed-flow & path reorientation, accounting, and agreement checks).
+  - [`VesselText.cs`](VesselText.cs) & [`VesselEdits.cs`](VesselEdits.cs) — Shared non-throwing parser/round-trip writer and atomic incremental `VesselEdits.TryApply` (step-by-step construction & live state sync with refusal-as-data).
+  - [`VesselCompare.cs`](VesselCompare.cs) & [`VesselOutcomeTable.cs`](VesselOutcomeTable.cs) — Non-publishing `VesselWatch` recorder, 4-verdict pairwise comparison (`Identical`/`Refines`/`Diverges`/`Incomparable`), and isolated multi-branch speculation table with grouped earliest-separation witnesses.
+  - [`VesselStitch.cs`](VesselStitch.cs) & [`VesselPartialIndex.cs`](VesselPartialIndex.cs) — Atomic all-or-none multi-port composition with `VesselStitchWitness` / `Reopen` drift checks, and bounded recorded-derivation prefix & owed-role partial index.
+  - [`VesselTests.cs`](VesselTests.cs) & [`VesselUpgradeTests.cs`](VesselUpgradeTests.cs) — xUnit conformance & upgrade suites covering `Sides.Agree` 64-triple parity, all 20 blind examples, T+1 edits, signed-flow reorientation, stitching, speculation, and partial completion lookup.
 - **Python CLI Reference:** [`vessel_verify.py`](vessel_verify.py) & [`test_vessel.py`](test_vessel.py) — Standalone CLI runner (`--check`, `--edit`) matching the C# runtime.
 - [`examples/`](examples/) — **20 verified, strictly label-free specimens** paired with separate answer keys:
   - [`examples/core_blind.md`](examples/core_blind.md) & [`examples/core_key.md`](examples/core_key.md) — 4 core ODV/orientation specimens (Cylinder vs. Möbius Strip, Reversible Hourglass, Canal Lock, 9-line Hysteresis Siphon).

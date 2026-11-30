@@ -133,7 +133,12 @@ public sealed class VesselMark
     public VesselMark Clone() => new(Kind, Atom, MarkInt, MarkAtom, Resolution, Edge, PathCell, Support);
 }
 
-public readonly record struct VesselGoal(VesselRef Ref, int Want);
+public readonly record struct VesselGoal(VesselRef Ref, int Want)
+{
+    /// <summary>Internal checker flag: mirrors the equidistant tie-break order in <c>Gap</c>
+    /// during <c>ReorientCheck</c> without changing the authored goal.</summary>
+    internal bool Reflected { get; init; }
+}
 
 public readonly record struct VesselJoin(VesselRef R0, VesselRef R1, VesselRef R2, int Threshold)
 {
@@ -146,7 +151,21 @@ public readonly record struct VesselJoin(VesselRef R0, VesselRef R1, VesselRef R
     };
 }
 
-public readonly record struct VesselEndpoint(int Peer, int Lane);
+/// <summary>Where a socket or proxy cell reads from: lane <paramref name="Lane"/> of
+/// machine <paramref name="Peer"/>'s port. A <see cref="Formal"/> endpoint is an
+/// unbound template slot (<c>K ?</c> / <c>C ?</c>): it reads unread and takes nothing
+/// until a stitch or a plug binds it. It is distinct from a dangling endpoint that
+/// names a peer or lane that does not exist.</summary>
+public readonly record struct VesselEndpoint(int Peer, int Lane)
+{
+    /// <summary>True for an unbound formal slot, written <c>?</c>.</summary>
+    public bool Formal { get; init; }
+
+    /// <summary>The unbound formal slot.</summary>
+    public static VesselEndpoint Unbound { get; } = new(-1, -1) { Formal = true };
+
+    public override string ToString() => Formal ? "?" : $"{Peer}.{Lane}";
+}
 
 public sealed class VesselMachineState
 {
@@ -292,6 +311,12 @@ public static partial class VesselParser
                         m.Cap.Add(null);
                         m.InitialN.Add(0);
                     }
+                    else if (t[1] == "?")
+                    {
+                        m.Proxy[m.Cap.Count] = VesselEndpoint.Unbound;
+                        m.Cap.Add(0);
+                        m.InitialN.Add(0);
+                    }
                     else if (t[1].Contains('.'))
                     {
                         var parts = t[1].Split('.');
@@ -317,76 +342,19 @@ public static partial class VesselParser
                 case "P":
                 case "P~":
                 {
-                    var ends = t[1].Split('-');
-                    var a = int.Parse(ends[0]);
-                    var b = int.Parse(ends[1]);
-                    var width = int.Parse(t[2]);
-                    var cost = 1;
-                    VesselRef? use = null;
-                    var neg = false;
-                    var gates = new List<VesselGate>();
-                    var rec = new List<VesselGate>();
-
-                    for (var i = 3; i < t.Length; i++)
-                    {
-                        var x = t[i];
-                        if (x.EndsWith(":1", StringComparison.Ordinal) && x.Length > 2 && x[..^2].All(char.IsDigit))
-                        {
-                            cost = int.Parse(x[..^2]);
-                        }
-                        else if (x[0] == '@')
-                        {
-                            var body = x[1..];
-                            if (body.StartsWith('!'))
-                            {
-                                neg = true;
-                                body = body[1..];
-                            }
-                            use = body.Length > 0 ? ParseRef(body) : null;
-                        }
-                        else if (x[0] == '?')
-                        {
-                            gates.Add(ParseGate(x[1..]));
-                        }
-                        else if (x[0] == '^')
-                        {
-                            rec.Add(ParseGate(x[1..]));
-                        }
-                        else
-                        {
-                            throw new FormatException($"Bad pipe token '{x}' in '{raw}'.");
-                        }
-                    }
-
-                    m.Pipes.Add(new VesselPipe(a, b, width, cost, use, neg, gates, spare: h == "P~", rec));
+                    if (!VesselText.TryParsePipe(t[1..], spare: h == "P~", out var pipe, out var why))
+                        throw new FormatException($"{why} in '{raw}'.");
+                    m.Pipes.Add(pipe!);
                     break;
                 }
 
                 case "L":
-                    if (t[1].StartsWith('@'))
-                    {
-                        m.Marks.Add(new VesselMark(VesselMarkKind.Path, pathCell: int.Parse(t[1][1..])));
-                    }
-                    else if (t[1].StartsWith('{'))
-                    {
-                        var sup = t[1] == "{}" ? VesselWords.AllMask : VesselWords.ParseSet(t[1]);
-                        m.Marks.Add(new VesselMark(VesselMarkKind.Open, support: sup));
-                    }
-                    else
-                    {
-                        int? markInt = IntRegex().IsMatch(t[2]) ? int.Parse(t[2]) : null;
-                        string? markAtom = markInt is null ? t[2] : null;
-                        var lm = new VesselMark(VesselMarkKind.Read, atom: t[1], markInt: markInt, markAtom: markAtom);
-                        for (var i = 3; i < t.Length; i++)
-                        {
-                            if (VesselWords.TryParseGlyph(t[i], out var edge))
-                                lm.Edge = edge;
-                            else
-                                lm.Resolution = int.Parse(t[i]);
-                        }
-                        m.Marks.Add(lm);
-                    }
+                {
+                    if (!VesselText.TryParseLandmark(t[1..], out var lm, out var why))
+                        throw new FormatException($"{why} in '{raw}'.");
+                    m.Marks.Add(lm!);
                     break;
+                }
 
                 case "A":
                 {
@@ -405,6 +373,11 @@ public static partial class VesselParser
 
                 case "K":
                 {
+                    if (t[1] == "?")
+                    {
+                        m.Sockets.Add(VesselEndpoint.Unbound);
+                        break;
+                    }
                     var parts = t[1].Split('.');
                     m.Sockets.Add(new VesselEndpoint(int.Parse(parts[0]), int.Parse(parts[1])));
                     break;

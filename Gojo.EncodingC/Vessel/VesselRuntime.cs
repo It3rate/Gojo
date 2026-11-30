@@ -384,14 +384,18 @@ public sealed class VesselMachine
         if ((VesselWords.Bit(w.Value) & goal.Want) != 0)
             return (0, 0);
 
-        var (x, m, h) = c.Value;
-        (int Dist, int Sign)? best = null;
-        foreach (var v in VesselWords.Order)
+        long x = c.Value.X, m = c.Value.M, h = c.Value.H;
+        (long Dist, int Sign)? best = null;
+        var order = goal.Reflected
+            ? new[] { VesselWords.After, VesselWords.AtFromAfter, VesselWords.AtFromBefore, VesselWords.Before }
+            : VesselWords.Order;
+        foreach (var v in order)
         {
             if ((VesselWords.Bit(v) & goal.Want) == 0)
                 continue;
 
-            int d, sg;
+            long d;
+            int sg;
             if (v == VesselWords.Before)
             {
                 d = x - (m - h - 1);
@@ -419,7 +423,28 @@ public sealed class VesselMachine
                 best = (d, sg);
         }
 
-        return best is null ? (null, 0) : (best.Value.Dist, best.Value.Sign);
+        if (best is null)
+            return (null, 0);
+        var clamped = best.Value.Dist > int.MaxValue ? int.MaxValue : (int)best.Value.Dist;
+        return (clamped, best.Value.Sign);
+    }
+
+    /// <summary>Evaluates a newly added landmark on the current settled state without
+    /// advancing goal run/sum ledgers.</summary>
+    internal void RefreshMark(int k)
+    {
+        if (State is null || k < 0 || k >= Marks.Count || k >= State.L.Length)
+            return;
+        State.L[k] = Side(Marks[k], State, null);
+    }
+
+    /// <summary>Re-runs agreement narrowing on the current settled state without
+    /// perturbing goal run/sum ledgers.</summary>
+    internal void RefreshJoins()
+    {
+        if (State is null)
+            return;
+        Narrow(State);
     }
 
     public void Judge(VesselMachineState st, VesselMachineState? prev)
@@ -566,6 +591,10 @@ public sealed class VesselWorld
 {
     public List<VesselMachine> Machines { get; }
     public List<string> Refused { get; } = [];
+
+    /// <summary>Formal template slots (<c>C ?</c>, <c>K ?</c>) that are not yet bound.
+    /// They read unread and take nothing; they are reported here, not as refusals.</summary>
+    public List<string> Unbound { get; } = [];
     internal Dictionary<(int Mi, int Ci), int?> Gid { get; } = [];
     internal List<(int Mi, int Ci)> Cells { get; } = [];
     internal HashSet<(int Mi, int PipeIdx)> Skip { get; } = [];
@@ -583,11 +612,37 @@ public sealed class VesselWorld
         Resolve();
     }
 
+    /// <summary>Re-resolves cells, proxies and takers after a structural edit to a
+    /// machine of this live world, keeping every surviving cell's rotor positions.</summary>
+    internal void Reresolve()
+    {
+        var oldOut = new Dictionary<(int, int), int>();
+        var oldIn = new Dictionary<(int, int), int>();
+        for (var g = 0; g < Cells.Count && g < _orot.Length; g++)
+        {
+            oldOut[Cells[g]] = _orot[g];
+            oldIn[Cells[g]] = _irot[g];
+        }
+        for (var mi = 0; mi < Machines.Count; mi++)
+        {
+            Machines[mi].World = this;
+            Machines[mi].MachineIndex = mi;
+        }
+        Resolve();
+        for (var g = 0; g < Cells.Count; g++)
+        {
+            if (oldOut.TryGetValue(Cells[g], out var o)) _orot[g] = o;
+            if (oldIn.TryGetValue(Cells[g], out var i)) _irot[g] = i;
+        }
+    }
+
     private void Resolve()
     {
         Gid.Clear();
         Cells.Clear();
         Skip.Clear();
+        Refused.Clear();
+        Unbound.Clear();
 
         for (var mi = 0; mi < Machines.Count; mi++)
         {
@@ -607,6 +662,12 @@ public sealed class VesselWorld
             var m = Machines[mi];
             foreach (var (ci, ep) in m.Proxy)
             {
+                if (ep.Formal)
+                {
+                    Gid[(mi, ci)] = null;
+                    Unbound.Add($"M{mi} cell {ci}: formal proxy ?; inactive until plugged");
+                    continue;
+                }
                 var pm = ep.Peer >= 0 && ep.Peer < Machines.Count ? Machines[ep.Peer] : null;
                 var ok = pm is not null
                     && ep.Peer != mi
@@ -640,7 +701,8 @@ public sealed class VesselWorld
                     var g = Gid[(mi, c)];
                     if (g is null)
                     {
-                        Skip.Add((mi, k));
+                        if (Skip.Add((mi, k)) && m.Proxy[c].Formal)
+                            Refused.Add($"M{mi} pipe {k}: touches unbound formal proxy cell {c}; skipped until plugged");
                     }
                     else
                     {
@@ -662,6 +724,15 @@ public sealed class VesselWorld
                     Skip.Add((mi, k));
                     Refused.Add($"M{mi} pipe {k}: a second taker of M{Cells[g].Mi} cell {Cells[g].Ci}; refused, it never runs");
                 }
+            }
+        }
+
+        for (var mi = 0; mi < Machines.Count; mi++)
+        {
+            for (var j = 0; j < Machines[mi].Sockets.Count; j++)
+            {
+                if (Machines[mi].Sockets[j].Formal)
+                    Unbound.Add($"M{mi} socket {j}: formal socket ?; reads unread until plugged");
             }
         }
 
@@ -733,14 +804,41 @@ public sealed class VesselWorld
         }
     }
 
+    /// <summary>Samples one socket on a live machine without re-gathering unrelated relays.</summary>
+    internal void SampleSocket(int mi, int socketIdx)
+    {
+        if (mi < 0 || mi >= Machines.Count)
+            return;
+        var m = Machines[mi];
+        if (m.State is null || socketIdx < 0 || socketIdx >= m.Sockets.Count || socketIdx >= m.State.K.Length)
+            return;
+        var ep = m.Sockets[socketIdx];
+        if (ep.Formal || ep.Peer < 0 || ep.Peer >= Machines.Count)
+        {
+            m.State.K[socketIdx] = VesselWords.AllMask;
+            return;
+        }
+        var peer = Machines[ep.Peer];
+        if (peer.State is null || ep.Lane < 0 || ep.Lane >= peer.Port.Count)
+        {
+            m.State.K[socketIdx] = VesselWords.AllMask;
+            return;
+        }
+        var r = peer.Port[ep.Lane];
+        var w = r.Kind == VesselRefKind.Cell ? VesselWords.AllMask : peer.Word(r, peer.State);
+        m.State.K[socketIdx] = peer.Orient == m.Orient ? w : VesselWords.Reorient(w);
+    }
+
     public void Tick()
     {
-        // 1. Recruit spare pipes
-        foreach (var m in Machines)
+        // 1. Recruit spare pipes (never recruit a skipped pipe)
+        for (var mi = 0; mi < Machines.Count; mi++)
         {
-            foreach (var p in m.Pipes)
+            var m = Machines[mi];
+            for (var k = 0; k < m.Pipes.Count; k++)
             {
-                if (p.Spare && !p.Active && p.Recruit is { Count: > 0 }
+                var p = m.Pipes[k];
+                if (p.Spare && !p.Active && !Skip.Contains((mi, k)) && p.Recruit is { Count: > 0 }
                     && p.Recruit.All(g => VesselWords.Holds(m.Word(g.Ref, m.State!), g.Mask, g.Certain)))
                 {
                     p.Active = true;
@@ -960,9 +1058,6 @@ public readonly record struct VesselTimedEdit(int MachineIndex, int AtTick, stri
 
 public static partial class VesselEdits
 {
-    [GeneratedRegex(@"^-?\d+$")]
-    private static partial Regex IntRegex();
-
     public static List<(int AtTick, string Edit)> Split(string spec)
     {
         var list = new List<(int, string)>();
@@ -971,142 +1066,13 @@ public static partial class VesselEdits
             var part = rawPart.Trim();
             if (part.Length == 0) continue;
             var atIdx = part.LastIndexOf('@');
-            if (atIdx > 0 && part[(atIdx + 1)..].All(char.IsDigit) && atIdx + 1 < part.Length)
+            if (atIdx > 0 && part[(atIdx + 1)..].All(char.IsDigit) && atIdx + 1 < part.Length
+                && part[..atIdx].Trim() != "landmark")
                 list.Add((int.Parse(part[(atIdx + 1)..]), part[..atIdx].Trim()));
             else
                 list.Add((0, part));
         }
         return list;
-    }
-
-    public static void Apply(VesselMachine m, string edit)
-    {
-        var tokens = edit.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        var op = tokens[0];
-        var a = tokens[1..];
-        VesselPipe Pipe() => m.Pipes[int.Parse(a[0])];
-
-        switch (op)
-        {
-            case "cut":
-            {
-                var p = Pipe();
-                p.Active = false;
-                p.Spare = false;
-                p.Recruit = null;
-                break;
-            }
-            case "recruit":
-                Pipe().Active = true;
-                break;
-            case "reverse":
-                Pipe().Neg = !Pipe().Neg;
-                break;
-            case "reorient":
-            {
-                var p = Pipe();
-                (p.A, p.B) = (p.B, p.A);
-                p.Neg = !p.Neg;
-                break;
-            }
-            case "width":
-                Pipe().Width = int.Parse(a[1]);
-                break;
-            case "cost":
-                Pipe().Cost = int.Parse(a[1]);
-                break;
-            case "ungate":
-                Pipe().Gates.Clear();
-                break;
-            case "gate":
-                Pipe().Gates.Add(VesselParser.ParseGate(a[1]));
-                break;
-            case "use":
-            {
-                var p = Pipe();
-                var body = a[1];
-                p.Neg = body.StartsWith('!');
-                body = body.TrimStart('!');
-                p.Use = body.Length > 0 ? VesselParser.ParseRef(body) : null;
-                break;
-            }
-            case "retarget":
-            {
-                var p = Pipe();
-                var ends = a[1].Split('-');
-                p.A = int.Parse(ends[0]);
-                p.B = int.Parse(ends[1]);
-                break;
-            }
-            case "add":
-            {
-                var ends = a[0].Split('-');
-                m.Pipes.Add(new VesselPipe(int.Parse(ends[0]), int.Parse(ends[1]), int.Parse(a[1]), 1, null, false, [], false, []));
-                break;
-            }
-            case "cap":
-                m.Cap[int.Parse(a[0])] = int.Parse(a[1]);
-                break;
-            case "fill":
-            {
-                var idx = int.Parse(a[0]);
-                var val = int.Parse(a[1]);
-                m.InitialN[idx] = val;
-                if (m.State is not null)
-                    m.State.N[idx] = val;
-                break;
-            }
-            case "pin":
-                m.Pins.Add((int.Parse(a[0]), int.Parse(a[1])));
-                break;
-            case "mark":
-            {
-                var lm = m.Marks[int.Parse(a[0])];
-                if (IntRegex().IsMatch(a[1])) { lm.MarkInt = int.Parse(a[1]); lm.MarkAtom = null; }
-                else { lm.MarkInt = null; lm.MarkAtom = a[1]; }
-                break;
-            }
-            case "res":
-                m.Marks[int.Parse(a[0])].Resolution = int.Parse(a[1]);
-                break;
-            case "want":
-            {
-                var j = int.Parse(a[0]);
-                m.Goals[j] = m.Goals[j] with { Want = VesselWords.ParseSet(a[1]) };
-                break;
-            }
-            case "invert":
-            {
-                var j = int.Parse(a[0]);
-                m.Goals[j] = m.Goals[j] with { Want = VesselWords.Reorient(m.Goals[j].Want) };
-                break;
-            }
-            case "negate":
-            {
-                var j = int.Parse(a[0]);
-                m.Goals[j] = m.Goals[j] with { Want = VesselWords.AllMask & ~m.Goals[j].Want };
-                break;
-            }
-            case "watch":
-                m.Port = [.. a.Select(VesselParser.ParsePortItem)];
-                break;
-            case "landmark":
-            {
-                int? markInt = IntRegex().IsMatch(a[1]) ? int.Parse(a[1]) : null;
-                string? markAtom = markInt is null ? a[1] : null;
-                var h = a.Length > 2 ? int.Parse(a[2]) : 0;
-                m.Marks.Add(new VesselMark(VesselMarkKind.Read, atom: a[0], markInt: markInt, markAtom: markAtom, resolution: h));
-                break;
-            }
-            case "plug":
-            {
-                var parts = a[1].Split('.');
-                m.Sockets[int.Parse(a[0])] = new VesselEndpoint(int.Parse(parts[0]), int.Parse(parts[1]));
-                break;
-            }
-            default:
-                throw new FormatException($"Unknown edit '{edit}'.");
-        }
     }
 }
 
@@ -1139,42 +1105,65 @@ public static class VesselVerifier
         return rows;
     }
 
+    private static bool IsSignedAtom(string? atom) => atom is { Length: >= 2 } && atom[0] is 'f' or 't';
+
+    /// <summary>A read landmark on a signed flow (<c>f&lt;p&gt;</c>) or signed total
+    /// transfer (<c>t&lt;p&gt;</c>), compared with an integer mark or with another signed
+    /// read. Its value is defined on the pipe's orientation, so reorienting the pipe
+    /// negates it and the word reorients with it.</summary>
+    internal static bool IsSignedFlowMark(VesselMark mk) =>
+        mk.Kind == VesselMarkKind.Read && IsSignedAtom(mk.Atom) && (mk.MarkAtom is null || IsSignedAtom(mk.MarkAtom));
+
+    /// <summary>Words whose meaning depends on the orientation of a definition: path
+    /// landmarks, signed-flow landmarks, open landmarks a join ties to one of those,
+    /// goals on any of them, and sockets reading any of them across a seam. Computed
+    /// to a fixpoint, since joins and sockets can carry the dependence further.</summary>
     private static List<HashSet<VesselRef>> PathDerived(List<VesselMachine> machines)
     {
         var pd = new List<HashSet<VesselRef>>(machines.Count);
         foreach (var m in machines)
         {
-            var lm = new HashSet<int>();
+            var set = new HashSet<VesselRef>();
             for (var k = 0; k < m.Marks.Count; k++)
             {
-                if (m.Marks[k].Kind == VesselMarkKind.Path)
-                    lm.Add(k);
-            }
-            var set = new HashSet<VesselRef>(lm.Select(k => new VesselRef(VesselRefKind.Landmark, k)));
-            for (var j = 0; j < m.Goals.Count; j++)
-            {
-                if (m.Goals[j].Ref.Kind == VesselRefKind.Landmark && lm.Contains(m.Goals[j].Ref.Index))
-                    set.Add(new VesselRef(VesselRefKind.Goal, j));
+                if (m.Marks[k].Kind == VesselMarkKind.Path || IsSignedFlowMark(m.Marks[k]))
+                    set.Add(new VesselRef(VesselRefKind.Landmark, k));
             }
             pd.Add(set);
         }
 
-        for (var mi = 0; mi < machines.Count; mi++)
+        var changed = true;
+        while (changed)
         {
-            var m = machines[mi];
-            for (var j = 0; j < m.Sockets.Count; j++)
+            changed = false;
+            for (var mi = 0; mi < machines.Count; mi++)
             {
-                var ep = m.Sockets[j];
-                if (ep.Peer >= 0 && ep.Peer < machines.Count && ep.Lane >= 0 && ep.Lane < machines[ep.Peer].Port.Count
-                    && pd[ep.Peer].Contains(machines[ep.Peer].Port[ep.Lane]))
+                var m = machines[mi];
+                for (var j = 0; j < m.Sockets.Count; j++)
                 {
-                    pd[mi].Add(new VesselRef(VesselRefKind.Socket, j));
+                    var ep = m.Sockets[j];
+                    if (!ep.Formal && ep.Peer >= 0 && ep.Peer < machines.Count && ep.Lane >= 0 && ep.Lane < machines[ep.Peer].Port.Count
+                        && pd[ep.Peer].Contains(machines[ep.Peer].Port[ep.Lane]))
+                    {
+                        changed |= pd[mi].Add(new VesselRef(VesselRefKind.Socket, j));
+                    }
                 }
-            }
-            for (var j = 0; j < m.Goals.Count; j++)
-            {
-                if (pd[mi].Contains(m.Goals[j].Ref))
-                    pd[mi].Add(new VesselRef(VesselRefKind.Goal, j));
+                foreach (var join in m.Joins)
+                {
+                    if (!pd[mi].Contains(join.R0) && !pd[mi].Contains(join.R1) && !pd[mi].Contains(join.R2))
+                        continue;
+                    for (var role = 0; role < 3; role++)
+                    {
+                        var r = join[role];
+                        if (r.Kind == VesselRefKind.Landmark && r.Index < m.Marks.Count && m.Marks[r.Index].Kind == VesselMarkKind.Open)
+                            changed |= pd[mi].Add(r);
+                    }
+                }
+                for (var j = 0; j < m.Goals.Count; j++)
+                {
+                    if (pd[mi].Contains(m.Goals[j].Ref))
+                        changed |= pd[mi].Add(new VesselRef(VesselRefKind.Goal, j));
+                }
             }
         }
         return pd;
@@ -1200,7 +1189,28 @@ public static class VesselVerifier
             for (var j = 0; j < m.Goals.Count; j++)
             {
                 if (pd[mi].Contains(m.Goals[j].Ref))
-                    m.Goals[j] = m.Goals[j] with { Want = VesselWords.Reorient(m.Goals[j].Want) };
+                    m.Goals[j] = m.Goals[j] with { Want = VesselWords.Reorient(m.Goals[j].Want), Reflected = !m.Goals[j].Reflected };
+            }
+            for (var k = 0; k < m.Marks.Count; k++)
+            {
+                var mk = m.Marks[k];
+                if (!pd[mi].Contains(new VesselRef(VesselRefKind.Landmark, k)))
+                    continue;
+                if (IsSignedFlowMark(mk))
+                {
+                    // The read negates under reorientation; so does an integer mark,
+                    // and the declared approach edge reorients.
+                    if (mk.MarkInt is not null && mk.MarkInt.Value != int.MinValue)
+                        mk.MarkInt = -mk.MarkInt.Value;
+                    if (mk.Edge is not null)
+                        mk.Edge = VesselWords.ReorientWord(mk.Edge.Value);
+                }
+                else if (mk.Kind == VesselMarkKind.Open)
+                {
+                    // A supposition tied by a join to an order-derived word is stated
+                    // on that order: its premise support reorients with it.
+                    mk.Support = VesselWords.Reorient(mk.Support);
+                }
             }
         }
 
@@ -1317,7 +1327,18 @@ public static class VesselVerifier
         foreach (var te in editList)
         {
             if (te.AtTick == 0)
-                VesselEdits.Apply(machines[te.MachineIndex], te.Edit);
+            {
+                if (te.MachineIndex < 0 || te.MachineIndex >= machines.Count)
+                {
+                    output.Add($"  refused: edit '{te.Edit}' names machine {te.MachineIndex}, which does not exist");
+                    ok = false;
+                }
+                else if (!VesselEdits.TryApply(machines[te.MachineIndex], te.Edit, out var why))
+                {
+                    output.Add($"  refused: M{te.MachineIndex} edit '{te.Edit}' @0: {why}");
+                    ok = false;
+                }
+            }
         }
         var timed = editList.Where(te => te.AtTick > 0).ToList();
 
@@ -1332,6 +1353,8 @@ public static class VesselVerifier
         var world = new VesselWorld(machines);
         foreach (var msg in world.Refused)
             output.Add("  refused: " + msg);
+        foreach (var msg in world.Unbound)
+            output.Add("  unbound: " + msg);
         world.Init();
 
         var rows = machines.Select(m => new List<string> { m.FormatRow(0) }).ToList();
@@ -1343,8 +1366,21 @@ public static class VesselVerifier
             {
                 if (te.AtTick == t)
                 {
-                    VesselEdits.Apply(machines[te.MachineIndex], te.Edit);
-                    rows[te.MachineIndex].Add($"(edit before t{t}: {te.Edit})");
+                    if (te.MachineIndex < 0 || te.MachineIndex >= machines.Count)
+                    {
+                        output.Add($"  refused: edit '{te.Edit}' @{t} names machine {te.MachineIndex}, which does not exist");
+                        ok = false;
+                    }
+                    else if (VesselEdits.TryApply(machines[te.MachineIndex], te.Edit, out var why))
+                    {
+                        rows[te.MachineIndex].Add($"(edit before t{t}: {te.Edit})");
+                    }
+                    else
+                    {
+                        output.Add($"  refused: M{te.MachineIndex} edit '{te.Edit}' @{t}: {why}");
+                        rows[te.MachineIndex].Add($"(refused before t{t}: {te.Edit} — {why})");
+                        ok = false;
+                    }
                 }
             }
             world.Tick();
