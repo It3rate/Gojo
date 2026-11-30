@@ -1163,6 +1163,46 @@ converged on it, and their best contributions are corrections.
 
 ---
 
+## Addendum — Invariant Placement, Contrast Contracts & Structural Inspection (2026-11-30)
+
+Synthesized from the three-agent cross-review of `summarize-composition-guide.md` (see [`summarize_composition_guide_assessment.md`](summarize_composition_guide_assessment.md)). These additions sharpen our contracts, curation rules, and Phase 1–2 probes **without adding any new architectural layer, primitive family, or RPC protocol**.
+
+### A.1 Three-Way Invariant Placement (With Explicit Inspection Premises)
+
+Every invariant-bearing composite or library rule must declare **where its guarantee lives**:
+
+1. **By construction (pair-as-entry):** The invalid state is unrepresentable in the law table or tuple structure itself (e.g., membership is a projection of valid `(child, box)` pairs; lives natively in packed `EncodingC` `RelationLaw`/`TransitionLaw` tables rather than scalar `VESSEL-3`, which lacks atomic 2-to-2 transfers).
+2. **At admission (boundary guard):** Entry atomically claims the required resource or check; when unavailable, admission is refused before membership changes.
+3. **Pending inside (visible owed obligation):** Entry succeeds while recording an explicit unresolved obligation bound to the member/event; fulfillment clears it, start/use exposes any deficit, and departure specifies an explicit cancel/retain rule.
+
+**Discriminator:** *"No boxes left — is the newcomer already a member?"* (No = by construction or admission; Yes with visible deficit = pending.)
+
+**Inspection premises (never skip):** Local static inspection never gives free global proofs. Pair projection does not prove every arrival was admitted or that resources are exclusive; admission invariants require a valid initial state and coverage of *every* mutation route (cancel, depart, release); pending obligations do not guarantee eventual discharge.
+
+### A.2 Six Phase 1–2 Contrast Contracts Added to the Probe Suite
+
+These are multi-part **composition contrasts** (kept here rather than inflating the atomic 193-entry [`primitives_catalog.md`](primitives_catalog.md)):
+
+1. **Three-placement scarce-box contrast:** Compare pair-entry, admission-boundary, and pending-obligation variants across full pool, failed admission, competing claims, cancel, depart, and rejoin—recording what follows by static inspection vs. what requires a run.
+2. **Door attempt-under-permission & stale-lock contrast:** In `VESSEL-3`, a closed gate (`?Llock:+`) makes no physical offer (`b = 0`), so `b > 0` witnesses *wall/room refusal* rather than *permission refusal*. Pin five cases on one dedicated lane with one outstanding attempt: absent request, request present but unanswered, refused by lock (via an explicit structural attempt waiting at the gate), crossed, and read/suppose moving zero live stock—including a lock flip between observation and crossing and checking that a delayed outcome from an earlier attempt cannot settle a new attempt.
+3. **Two-actor shared-pivot targeted-revision contrast:** One shared pivot, two independent observers/selectors. After one witnesses a failed expectation, it rebinds its read while the second actor and the shared source stay bit-identical (host-steered first in `VESSEL-3`; law-driven in packed `EncodingC`, building on `Tests/SelfRunningTests.cs:130`).
+4. **Physically blocked vs. happened-but-non-compliant (*violable procedure*)** and **Still vs. Again (*excursion witness*):** Pin the difference between a hard gate blocking motion vs. a judging goal flagging an unchecked crossing that physically occurred, and show why two matching endpoint snapshots cannot separate unbroken continuity from interruption without explicit change-recording scope.
+5. **Open coreference (`same?` bridge) in `OutcomeTable`:** Hold two candidate correspondence worlds—genuine shared capacity/failure vs. independent capacity (not merely a `VESSEL-3` `pin`, which aggregates face reads without pooling stock)—and refuse independence claims until a decisive relation settles them.
+6. **Partial-publication stitch probe (Phase 2):** Compare private atomic construction against prematurely publishing a passage before its lock, verifying all-or-none visibility.
+
+### A.3 History Non-Reorientation, Completeness & Bounded Partials
+
+- **Timelines are evidence, never reoriented:** Reading a history backwards is discovery order, never reversal of what occurred; repeated states (`closed → open → closed`) are distinct occurrences.
+- **Structural completeness:** Keep *unknown value (`?`)* distinct from *missing structural role / still waiting*. Test minimality by withdrawing one participating relation and checking which conclusion opens.
+- **Bounded construction partials (Phase 3–4, deferred):** Index partial builds strictly along **recorded derivation prefixes** keyed by *(established relations, owed roles, next separating move)*—never exhaustive $k!$ build-order enumeration, and never splitting identical finished library entries solely by hidden recipe.
+- **Finite vs. growing `"each"`:** In packed `EncodingC`, a `Wiring` over `Rows` already *is* finite-domain `"each"`. Growing-domain `"each"` remains gated on **allocation by law** (Gap 15; dormant spare rows meanwhile).
+
+### A.4 Explicit Guardrails (Do Not Build)
+
+Do **not** introduce 2-bit `read`/`suppose`/`apply` mode bits, `operation_id` opcodes, shared RPC packet/correlation-ID buses, passive RPC responder objects, `one-shot`/`ongoing` subscription layers, a privileged `"I"`/`Actor`/`FocusManager` class, a separate ground-truth `"world"` tier, generic `precedes`/order-kind tags, noun/verb/`run` bits, separate `"each"`/`map()` wrappers, or linguistic valency tables inside the substrate (natural-language framings stay in `Lens`).
+
+---
+
 ## Peer-Review Suggestions for Follow-Up (Non-Binding)
 
 During the final blind vote (`20261130-101713-comp-e991`), all three reviewers converged on three targeted follow-up suggestions. These are recorded as **suggestions to weigh during implementation**, not binding rules:

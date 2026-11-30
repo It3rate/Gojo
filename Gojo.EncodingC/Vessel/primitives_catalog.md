@@ -3,6 +3,11 @@
 *Synthesized on 30 November 2026 from three independent catalogs generated in parallel by Claude (101 entries), Codex (104 entries), and Antigravity (140 entries) — **345 raw verified entries** deduplicated into **193 canonical atomic primitives** across **13 families**.*
 
 > **Purpose & Scope:** This is the canonical, **encoding-free** specification of fundamental, irreducible physical and epistemic building blocks that are expressible in current `VESSEL-3` (without future trolley perspectives or carrier-free decision-space transitions). Every entry below was backed by at least one `VesselVerifier`-passing (`check: true`) prototype in the source catalogs, stripped of code here so the catalog serves both as a clean conceptual atlas and as a blind specification sheet for head-to-head encoding and composition work.
+>
+> **Curation & Invariant-Placement Rules (2026-11-30):**
+> - **Invariant placement:** When encoding or refining any invariant-bearing primitive (e.g., reservations, turnstiles, conformance gates, mutexes, seams), explicitly state *where its guarantee lives* — **by construction** (invalid tuple excluded structurally), **at admission** (refused at boundary), or **pending** (admitted with visible owed deficit) — along with its inspection premises (initial state, mutation-route coverage, exclusivity).
+> - **Structural completeness test:** An entry is minimal when withdrawing any participating relation opens a previously settled conclusion. Keep **unknown value (`?`)** strictly distinct from **missing structural role / still waiting**.
+> - **Atomicity boundary:** Multi-part behavioral contrasts (e.g., 3-placement scarce-box, door stale-lock, two-actor shared pivot, *still vs. again*, *blocked vs. unauthorized-but-happened*) live in [`composition_guide.md`](composition_guide.md) (Addendum A.2), not here.
 
 ---
 

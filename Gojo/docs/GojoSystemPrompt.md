@@ -165,7 +165,8 @@ slot -> element
 ```
 
 Partial binding is valid. Unbound slots remain inspectable; incompleteness is a
-read, not automatically an exception.
+read, not automatically an exception. Keep an unknown value (`?`) distinct from
+a missing structural role that is still waiting to be filled or to occur.
 
 Partial construction patterns are first-class participation, as legitimate as
 fully constructed patterns. Connect known parts, open roles, constraints, and
@@ -950,7 +951,9 @@ Step
 ```
 
 A timeline is evidence, not merely a log. Preserve it when later reads need to
-explain causality, replay, refinement, or stale state.
+explain causality, replay, refinement, or stale state. A timeline is never
+reoriented as a definition: reading it backwards is discovery order, not
+reversal of what occurred, and repeated states remain distinct occurrences.
 
 Participation and utility of connections are also dynamic structure. Exploratory
 connections may strengthen, weaken, redirect, or disappear through feedback.

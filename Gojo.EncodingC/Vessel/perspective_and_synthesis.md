@@ -15,10 +15,11 @@ In biology (*biceps vs. brachialis*), geometry (*L / T / Cross*), mechanics (*La
 
 ## 2. Six Architectural Principles
 
-### P1. Focus (`attends to`) Is a Non-Mutating Cursor, Not a Copy or Diff
+### P1. Focus (`attends to`) Is a Non-Mutating View, Not a Copy or Diff
 - **Focus says what to read; a fork/diff says what changed.** Switching from *Last Straw* to *Spark* on the exact same machine (buildup + weak support/valve + small event) should move a lightweight view rather than duplicating or rewriting the machine.
-- **Minimal focus shape:** a 3-field cursor `(selection_id, anchor_id, read_rule)` that can anchor on a **relation/pipe**, not just a cell/object (e.g., *"anchor on the pipe adding load to support"* vs. *"anchor on the valve restraining release"*).
-- When asking *"what if this valve opens?"*, create a hypothetical fork (`--edit` / overlay) and use the focus cursor to bound what you compare.
+- **Grounded in packed `EncodingC` (`Closure.Of`):** Selective focus expansion stopping at published ports already lives in `Closure.Of(engine, seeds, reach, open)` and `Question.Cone` (with different questions—e.g., *"what next?"* vs. *"how did I get here?"*—using different seed surfaces rather than a new cursor container). Keep `Closure.Attend()` strictly for **execution gating** (which rows run), not non-mutating observation, and note that `open > 0` is an analysis view rather than a runtime peer right to read inside another owner.
+- **Minimal focus shape:** a 3-field binding `(selection_id, anchor_id, read_rule)` that can anchor on a **relation/pipe**, not just a cell/object (e.g., *"anchor on the pipe adding load to support"* vs. *"anchor on the valve restraining release"*).
+- When asking *"what if this valve opens?"*, create a caller-local hypothetical fork (`Fork` / `--edit` overlay) and use focus to bound what you compare.
 
 ### P2. Static One-Shot Qualities & Honest Openness (`?`)
 - Concepts should often be recognizable **directly from static structure without simulating forward**, using four independent qualitative states:
@@ -34,10 +35,11 @@ In biology (*biceps vs. brachialis*), geometry (*L / T / Cross*), mechanics (*La
 - **The Swap Test:** If replacing a sub-assembly with another assembly having the same outward behavior cannot change the answer to the active question, treat it as one collapsed whole (*T as junction*). The instant a failed move or finer question depends on internals (*corner collision*, *fabrication seam*), open it back up.
 - **Avoid double-counting across layers:** Start at the layer the focus cares about; naming two corners + shared stem must not outvote naming the whole `T`.
 
-### P4. The Trolley Split: World Physics vs. Agent Intention & Traversal
-- Keep the **observer/agent ("trolley")** as a separate state over the structure rather than baking it into the static graph:
-  - **Structure** defines what is connected and what moves are permitted.
-  - **Trolley** defines where the agent is, which way it faces, and what move it attempts.
+### P4. The Trolley Split: World Physics vs. Selector Roles & Traversal
+- Keep the **observer/selector ("trolley")** separate from the static graph without inventing a privileged `"I"` or `Actor` class:
+  - **Four distinct roles:** keep *occupied position*, *attended relation (focus)*, *intended move*, and *actual move* separate—they may coincide, or refusal can shift attention without moving position.
+  - **No full private world copies:** multiple selectors share one world structure and carry only per-selector focus, goals, and sparse private beliefs/memory.
+  - **Existing packed precedent & exit criterion:** packed `EncodingC` already proves single-watcher endogenous attention retargeting via laws writing `ReferencePlanes` (`Tests/SelfRunningTests.cs:130`). The concrete multi-actor exit test is a **two-actor shared-pivot fixture** where one actor revises its question on refusal while the second actor and the shared source stay bit-identical.
 - **Separate decisive side from urgency:** Encode `ahead` vs. `behind` (ODV side word) independently from `how soon` (distance). Two trolleys millimeters apart straddling a T-stem are close in position yet on opposite sides of *"can I take the stem without reversing?"*
 - **First-class traversal step:** Represent a step as `(before_state, attempted_move, after_result)` pointing into the same graph. That makes `"requested left, went right"` non-contradictory — cleanly separating **"I changed my mind"** (reversal lives in the intention) from **"the rail forced me"** (reversal lives in the world).
 
