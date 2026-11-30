@@ -130,6 +130,7 @@ public sealed class VesselTests
         foreach (var rel in new[]
         {
             "format_spec.md",
+            "composition_guide.md",
             Path.Combine("examples", "core_blind.md"),
             Path.Combine("examples", "novel_claude_blind.md"),
             Path.Combine("examples", "novel_additional_blind.md")
