@@ -350,9 +350,53 @@ footer {
   flex-wrap: wrap;
   gap: 12px;
 }
+.legend-grid {
+  display: grid;
+  grid-template-columns: 1.35fr 1fr;
+  gap: 16px;
+  margin-top: 14px;
+}
+.legend-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.legend-list.single {
+  grid-template-columns: 1fr;
+}
+.legend-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+  font-size: 14px;
+  line-height: 1.4;
+}
+.tok {
+  flex: 0 0 auto;
+  display: inline-block;
+  min-width: 32px;
+  text-align: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--code-bg);
+  color: var(--code-ink);
+  font: 700 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.tok.warm { background: var(--warm); color: #fffdf7; }
+.tok.teal { background: var(--accent); color: #fffdf7; }
+.legend-note {
+  margin: 12px 0 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  font-size: 13.5px;
+  color: var(--muted);
+}
 @media (max-width: 820px) {
   .stats, .timeline { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .concept-grid, .pair-grid, .side-by-side { grid-template-columns: 1fr; }
+  .concept-grid, .pair-grid, .side-by-side, .legend-grid, .legend-list { grid-template-columns: 1fr; }
 }
 </style>
 </head>
@@ -362,6 +406,8 @@ footer {
     <a href="/">Gojo home</a>
     <a href="/encoding/">Encoding</a>
     <a href="/encoding/explorer/">Interactive Explorer</a>
+    <a href="#legend">VESSEL-3 Legend</a>
+    <a href="#atlas">196-Primitive Atlas</a>
   </nav>
 </header>
 <main>
@@ -510,9 +556,53 @@ footer {
     </div>
   </section>
 
-  <!-- SECTION 4: DEGENERATE SIBLINGS SHOWCASE -->
+  <!-- SECTION 4: QUICK VESSEL-3 LEGEND -->
+  <section id="legend">
+    <div class="sec-head"><span class="sec-num">04</span><h2>Quick Legend: Reading a <code>VESSEL-3</code> Block</h2></div>
+    <p>
+      Every block below is plain text with <strong>no names or comments</strong>. Identity is purely declaration position, counted from <code>0</code>
+      within each machine (<code>C</code> 0, 1, 2…; <code>P</code> 0, 1…; <code>L</code> 0, 1…). Just <strong>12 line letters</strong> and one 4-state qualitative word express the entire library:
+    </p>
+    <div class="legend-grid">
+      <div class="card">
+        <span class="tag">Line Letters</span>
+        <h3>Structure &amp; Wiring Records</h3>
+        <ul class="legend-list">
+          <li><span class="tok">V</span><span><strong>Version</strong> — grammar version (<code>V 3</code>)</span></li>
+          <li><span class="tok">T</span><span><strong>Ticks</strong> — observation window length</span></li>
+          <li><span class="tok">M</span><span><strong>Machine</strong> — one local unit (<code>M -</code> flips orientation)</span></li>
+          <li><span class="tok">C</span><span><strong>Cell</strong> — <code>cap n</code> stock, <code>*</code> exterior, or <code>m.l</code> proxy</span></li>
+          <li><span class="tok">J</span><span><strong>Joint / Pin</strong> — binds two cells as one shared site</span></li>
+          <li><span class="tok">P</span><span><strong>Pipe</strong> — conserved flow <code>a-b w</code> (optional <code>k:1</code>)</span></li>
+          <li><span class="tok">P~</span><span><strong>Spare Pipe</strong> — orthogonal outlet recruited once by <code>^</code></span></li>
+          <li><span class="tok">L</span><span><strong>Landmark</strong> — 4-state read on atom, path <code>@c</code>, or open <code>{…}</code></span></li>
+          <li><span class="tok">A</span><span><strong>Agreement</strong> — local constraint across 3 words (<code>2</code> = coarse)</span></li>
+          <li><span class="tok">G</span><span><strong>Goal</strong> — wanted side(s) of a word; emits an error word</span></li>
+          <li><span class="tok">O</span><span><strong>Port / Output</strong> — public lanes exposed (words or cell <code>c#</code>)</span></li>
+          <li><span class="tok">K</span><span><strong>Socket</strong> — reads word lane <code>m.l</code> from another machine</span></li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <span class="tag warm">Reads, Operators &amp; Words</span>
+        <h3>What Landmarks Read &amp; How Gates Steer</h3>
+        <ul class="legend-list single">
+          <li><span class="tok teal">n m p</span><span>Cell <strong>count</strong> (<code>n#</code>), <strong>room</strong> (<code>m#</code>), pinned site total (<code>p#</code>); <code>o#</code>/<code>q#</code> open/payable exits</span></li>
+          <li><span class="tok teal">f t b d</span><span>Pipe <strong>flow</strong> (<code>f#</code>), <strong>total</strong> (<code>t#</code>), refusal <strong>pressure</strong> (<code>b#</code>), shortfall <strong>debt</strong> (<code>d#</code>)</span></li>
+          <li><span class="tok teal">g r s</span><span>Goal <strong>gap</strong> (<code>g#</code>), unmet <strong>run</strong> streak (<code>r#</code>), cumulative gap <strong>sum</strong> (<code>s#</code>)</span></li>
+          <li><span class="tok warm">? ^ @</span><span><code>?ref:set</code> <strong>certain</strong> gate · <code>?ref~set</code> <strong>possible</strong> gate · <code>^</code> one-shot trigger · <code>@ref</code>/<code>@!ref</code> steer pipe direction</span></li>
+          <li><span class="tok">- 0 +</span><span>The <strong>4-state ODV word</strong>: <code>-</code> before/below, <code>-0</code> at from below, <code>+0</code> at from above (<code>0</code> = either), <code>+</code> after/above; <code>?</code> unread, <code>!</code> contradiction</span></li>
+        </ul>
+        <p class="legend-note">
+          Example: <code>P 0-1 1 @G0</code> moves up to 1 unit per tick between cell <code>0</code> and cell <code>1</code>, steered forward (<code>+</code>) or backward (<code>-</code>) by Goal <code>0</code>'s error word.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 5: DEGENERATE SIBLINGS SHOWCASE -->
   <section id="siblings">
-    <div class="sec-head"><span class="sec-num">04</span><h2>The 12 Promoted Degenerate Sibling Families</h2></div>
+    <div class="sec-head"><span class="sec-num">05</span><h2>The 12 Promoted Degenerate Sibling Families</h2></div>
     <p>
       These twelve concepts earned multiple side-by-side encodings in the Master Library because different authors—or deliberate multi-variants—produced
       genuinely distinct physical mechanisms realizing the same conceptual role. Below are four concrete side-by-side pairs straight from the verified library, followed by the full 12-family table.
@@ -725,9 +815,9 @@ O L0 L1</code></pre>
     </div>
   </section>
 
-  <!-- SECTION 5: GESTALT CLUSTERS -->
+  <!-- SECTION 6: GESTALT CLUSTERS -->
   <section id="clusters">
-    <div class="sec-head"><span class="sec-num">05</span><h2>Gestalt &amp; Focus-Collapse Clusters</h2></div>
+    <div class="sec-head"><span class="sec-num">06</span><h2>Gestalt &amp; Focus-Collapse Clusters</h2></div>
     <p>
       Where blind guesses landed on a neighboring concept, they clustered tightly around <strong>eight shared physical skeletons</strong>.
       In each cluster, the underlying wiring is nearly identical—what splits the concepts is <strong>which port, consequence, or perturbation is put in focus</strong>:
@@ -751,12 +841,13 @@ O L0 L1</code></pre>
     </div>
   </section>
 
-  <!-- SECTION 6: COMPRESSED INTERACTIVE ATLAS OF ALL 196 PRIMITIVES / 210 SPECIMENS -->
+  <!-- SECTION 7: COMPRESSED INTERACTIVE ATLAS OF ALL 196 PRIMITIVES / 210 SPECIMENS -->
   <section id="atlas">
-    <div class="sec-head"><span class="sec-num">06</span><h2>Compressed Atlas of All 196 Primitives (210 Verified Specimens)</h2></div>
+    <div class="sec-head"><span class="sec-num">07</span><h2>Compressed Atlas of All 196 Primitives (210 Verified Specimens)</h2></div>
     <p>
       Grouped into 13 compact families to keep the page concise. Expand any family to inspect its primitives, invariant placements, degenerate variants,
       and the exact C#-verified <code>VESSEL-3</code> code block—or filter across all 210 specimens instantly.
+      <a href="#legend">Need a quick refresher on <code>V T M C P L O</code>? See the VESSEL-3 Legend ↑</a>
     </p>
     <div class="atlas-controls">
       <input id="atlasSearch" type="search" placeholder="Filter by ID, name, concept, placement, or author (e.g. Corner, P195, hysteresis, pending, codex)..." aria-label="Filter primitives">
