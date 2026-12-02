@@ -1,0 +1,28 @@
+# Stage 3 Findings — Bounded Probe Generator, Selective Segmentation, Blind Paired Trials & Precision Fixes
+
+*Merged at `8034389b` (+ `Q1`/`Q2` blind-trial precision fixes below; full `Gojo.slnx` passing, `Gojo.EncodingC`: **475 / 475** tests, **0 warnings in `Vessel/`**, 0 floats, 0 `System.Math`).*
+
+## 1. Merged Implementation Summary
+- **Backbone:** Claude's clean, name-free-by-construction `VesselProbeGen.cs` & `VesselSegment.cs`, integrated with surgical cherry-picks from Codex & Antigravity:
+  - **From Codex:** Per-lane + bounded 2-lane joint untimed ordering splits (`ObservedLanes = 1` vs. `2`, fixing both lane-order dependence and single-bit landmark drops), pair-local intervention costs, `AllowTiming` flag, structural contested-seam grouping by owner cell (`VesselSlotRef` reopened `Seams`), and passage-only residuals.
+  - **From Antigravity:** Complete working `Plug`/`Unplug`/`PlugDelayed` lowering, `MidTick`, `EditSignature` deduplication, `Kind = null` on `HandContrast`, `StructuralOutcomeSplits`, `PassageSamples` preservation in `VesselSegment.Slice` (so Stage-0 `PassageIndex` odometer corroboration works inside covers), overlap-computed `CompetingBindingsDisagree`, and the 16-block verified [stage3_scenes.md](stage3_scenes.md) (zero-jump Release Triad + composable formal-slot `seg-part-*` building blocks).
+
+## 2. Stage 3 Blind Paired Trials Scorecard (**12 / 12 Exact Cold Hits — 100% PASS**)
+Each model authored 2 label-free coarse-degenerate pairs (identical untimed — and in all 6 pairs even timed — exterior baseline), keeping **3 separable** (`P1`, `Q1`, `R1`) and **3 deliberately unresolved on exterior probes** (`P2`, `Q2`, `R2`). Peers diagnosed them cold with zero key files read:
+
+| Pair | Author | Ground Truth | Hidden Structure / Distinction | Cold Diagnoses | Score |
+|---|---|---|---|---|---|
+| **P1** | Codex | **SEPARABLE** | Prescribed socket chain (`?K0:+`) vs. decoy socket + synchronized internal clock (`?L0:+`); `CutStart`/`Unplug` splits untimed at cost `(1, 1, 1, false)` | Claude: exact (`cut 0` / `cut 1`) · Agy: exact (`Unplug` / `CutStart` cost `(1,1,1,false)`) | **2 / 2** |
+| **P2** | Codex | **UNRESOLVED** (exterior) | Unpublished `M1` reading `M0.L0`: one-shot (`t2`) vs. persistent oscillator (`t2..t8`); unsplit across 11 exterior probes; distinct `M1` residuals in `VesselSegment` | Claude: exact (`Unresolved`, `t2` vs `t2..t8` residuals) · Agy: exact (`Unresolved` 11 cases, exact residual ticks) | **2 / 2** |
+| **Q1** | Claude | **SEPARABLE** | Blocked failure (`C 1 1 -> C 0 0`, unpublished `b0 > 0`) vs. absent-driver abandonment (`C 1 0 -> C 1 0`, `b0 == 0`); `FillOne` splits untimed at `(1, 1, 1, false)` | Codex: exact (`FillOne`, `ContentionOrRefusal` vs none) · Agy: exact (`FillOne`, `b0 > 0` vs `0` + caught `VesselSegment` bug!) | **2 / 2** |
+| **Q2** | Claude | **UNRESOLVED** (exterior) | Identical drain `c0 -> c1` + disconnected private same-machine oscillator `c2 <-> c3` on right; unsplit across all exterior probes | Codex: exact (`Unresolved` + caught same-machine residual swallowing!) · Agy: exact (`Unresolved` + caught whole-machine footprint bug!) | **2 / 2** |
+| **R1** | Agy | **SEPARABLE** (behavioral + structural) | Strictly passive observer vs. dormant backpressure-gated taker on `M0.c1`; `FillOverThreshold` (`fill 0 3`) splits behaviorally at `(1, 1, 2, false)` AND `SecondForeignTaker` gives structural `Ran` vs `StitchRefused` | Codex: exact (`fill 0 3` + `SecondForeignTaker` `StitchRefused`) · Claude: exact (`fill 0 3` + `SecondForeignTaker` `StitchRefused` + `Taking` passivity) | **2 / 2** |
+| **R2** | Agy | **UNRESOLVED** (exterior) | `M0` alone vs. `M0` + strictly non-taking unpublished `M1` (`C 0.0` untouched, private `c1 -> c2` at `t=1, 2`); unsplit even under `SecondForeignTaker`, 2 `UncoveredActivity` residuals on `M1` | Codex: exact (`Unresolved` 9 cases, `M1.c1/c2` at `t1, t2`) · Claude: exact (`Unresolved`, `Passive`, `M1.c1/c2` residuals at `t1, t2`) | **2 / 2** |
+
+- **Codex:** 4 / 4 exact · **Claude:** 4 / 4 exact · **Antigravity:** 4 / 4 exact
+- **Cumulative Blind Challenge Record (Stages 0–3):** **53 / 54 exact cold hits (98.1%), 54 / 54 (100%) physically faithful**, zero fabricated splits on deliberately unresolved pairs!
+
+## 3. Two Real Precision Bugs Caught by the Blind Trials & Fixed Immediately
+The Stage 3 blind trials fulfilled their exact design purpose — keeping the architecture honest by catching two genuine edge-case flaws in `VesselSegment.cs`:
+1. **Caught by Codex & Antigravity on `Q2` (Intra-Machine Residual Swallowing):** `VesselSegment` previously credited the *entire machine* whenever any lane of that machine appeared in a cover, swallowing `Q2-right`'s disconnected same-machine oscillator (`c2 <-> c3`). **Fix landed:** Explicit `PartPath` covers credit their owned part range, while lane-only covers (`PartPath.Count == 0`) credit only the cells/pipes actually read by their lanes/landmarks/goals/passages (`CreditLane`), immediately surfacing `M0.c2` and `M0.c3` as `UncoveredActivity` residuals.
+2. **Caught by Antigravity on `Q1` (`DeadlineMissed` Firing `ContentionOrRefusal` Without Backpressure):** `VesselSegment` previously fired `ContentionOrRefusal` on any `Violated` expectation cover, collapsing zero-pressure abandonment (`Q1-right`) with backpressured blocked failure (`Q1-left`). **Fix landed:** `DeadlineMissed` now fires `ContentionOrRefusal` *only* when `b > 0` backpressure (or a contested seam / explicit refusal) is present, keeping zero-pressure abandonment cleanly distinct directly on expectation covers. Both fixes are now locked down by regression assertions in `VesselStage3Tests.S3_3`.

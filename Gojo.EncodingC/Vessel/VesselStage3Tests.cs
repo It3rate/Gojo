@@ -232,27 +232,31 @@ public sealed class VesselStage3Tests
         Assert.Contains(1, revised.ReopenedCovers);
         Assert.Equal(VesselCoverStatus.Established, revised.Selected.Single(s => s.Cover == 1).Status);
 
-        // 3. Blocked failure vs Abandonment: both miss the goal, yet blocked failure has persistent
-        // backpressure (b0 > 0 -> ContentionOrRefusal) whereas abandonment (driver withdrawn mid-run)
-        // has zero backpressure (NO ContentionOrRefusal) and splits cleanly on the pressure lane!
+        // 3. Blocked failure vs Abandonment: both miss the goal deadline, yet blocked failure has
+        // persistent backpressure (b0 > 0 -> ContentionOrRefusal) whereas abandonment (driver
+        // withdrawn mid-run) has zero backpressure (NO ContentionOrRefusal) — directly on the
+        // expectation cover itself as well as on the pressure lane!
         var blockedEdits = new[] { new VesselTimedEdit(0, 2, "cut 1"), new VesselTimedEdit(0, 2, "cut 2") };
         var abandonEdits = new[] { new VesselTimedEdit(0, 2, "cut 0") };
         var blocked = VesselSegment.Segment(pursuit, covers, new VesselSegmentQuery(Edits: blockedEdits, Horizon: 8));
         var abandoned = VesselSegment.Segment(pursuit, covers, new VesselSegmentQuery(Edits: abandonEdits, Horizon: 8));
         Assert.Equal(VesselCoverStatus.Violated, blocked.Selected.Single(s => s.Cover == 0).Status);
         Assert.Equal(VesselCoverStatus.Violated, abandoned.Selected.Single(s => s.Cover == 0).Status);
+        Assert.Contains(VesselZoomTrigger.ContentionOrRefusal, blocked.ZoomTriggers);
+        Assert.DoesNotContain(VesselZoomTrigger.ContentionOrRefusal, abandoned.ZoomTriggers);
         // Check raw pressure lane L2 (b0): blocked has '+', abandoned stays at-mark '0' throughout!
         var blockedTrace = VesselOperators.View(pursuit, P(L(0, 2)), 8, blockedEdits);
         var abandonTrace = VesselOperators.View(pursuit, P(L(0, 2)), 8, abandonEdits);
         Assert.Equal(VesselVerdict.Diverges, VesselProject.Compare(blockedTrace, abandonTrace, timing: false).Verdict);
 
-        // Using a phase-style horizon check (no Deviated violation) separates backpressured block from zero-pressure abandonment on ContentionOrRefusal!
-        var goalPhase = new VesselPhaseContract(new VesselLaneTest(0, Plus), new VesselLaneTest(1, Plus), [], [new(new(VesselPhaseStatus.No, VesselPhaseStatus.No), new(VesselPhaseStatus.Yes, VesselPhaseStatus.Yes))]);
-        var phaseCover = new VesselFrameCover[] { new("pursuit-phase", [], [L(0, 0), L(0, 0)], Phase: goalPhase) };
-        var blockedPhase = VesselSegment.Segment(pursuit, phaseCover, new VesselSegmentQuery(Edits: blockedEdits, Horizon: 8));
-        var abandonPhase = VesselSegment.Segment(pursuit, phaseCover, new VesselSegmentQuery(Edits: abandonEdits, Horizon: 8));
-        Assert.Contains(VesselZoomTrigger.ContentionOrRefusal, blockedPhase.ZoomTriggers);
-        Assert.DoesNotContain(VesselZoomTrigger.ContentionOrRefusal, abandonPhase.ZoomTriggers);
+        // Blind-trial Q2 regression: a lane-only cover on M0's drain (c0 -> c1) still surfaces
+        // disconnected same-machine activity (c2 <-> c3 oscillator) as UncoveredActivity residuals!
+        var sameMachineHidden = Text("M\nC 3 3\nC 3 0\nC 1 1\nC 1 0\nP 0-1 1\nP 2-3 1\nP 3-2 1\nL n0 0\nL n1 0\nL n2 0\nO L0 L1");
+        var drainCover = new VesselFrameCover[] { new("drain", [], [L(0, 0), L(0, 1)], Expectation: new VesselExpectationContract(new VesselLaneTest(1, Plus), ReachBy: 3)) };
+        var hiddenRes = VesselSegment.Segment(sameMachineHidden, drainCover, new VesselSegmentQuery(Horizon: 6));
+        Assert.Contains(hiddenRes.Residuals, r => r.Machine == 0 && r.Lane == new VesselRef(VesselRefKind.Cell, 2) && r.Reason == VesselResidualReason.UncoveredActivity);
+        Assert.Contains(hiddenRes.Residuals, r => r.Machine == 0 && r.Lane == new VesselRef(VesselRefKind.Cell, 3) && r.Reason == VesselResidualReason.UncoveredActivity);
+        Assert.DoesNotContain(hiddenRes.Residuals, r => r.Machine == 0 && r.Lane == new VesselRef(VesselRefKind.Cell, 0));
     }
 
     // ---- S3.4 --------------------------------------------------------------------------

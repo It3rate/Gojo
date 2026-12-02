@@ -273,12 +273,14 @@ public static class VesselSegment
             if (isMarginal)
                 t.Add(VesselZoomTrigger.MarginalFit);
 
-            // 3. ContentionOrRefusal (contested seam, violated contract, explicit refusal, or backpressured Horizon block — NOT zero-pressure abandonment)
+            // 3. ContentionOrRefusal (contested seam, violated contract, explicit refusal, or backpressured Horizon/Deadline block — NOT zero-pressure abandonment)
             var hasBackpressure = fp.Any(pressureMachines.Contains);
-            var blockedAtHorizon = status[ci] == VesselCoverStatus.NotEstablished &&
-                (cause is VesselPhaseCause.Horizon || ecause is VesselExpectationCause.DeadlineMissed) &&
-                hasBackpressure;
-            if (touchingContestSeams.Count > 0 || status[ci] == VesselCoverStatus.Violated ||
+            var blockedAtHorizon =
+                ((status[ci] == VesselCoverStatus.NotEstablished && cause is VesselPhaseCause.Horizon)
+                 || (status[ci] == VesselCoverStatus.Violated && ecause is VesselExpectationCause.DeadlineMissed))
+                && hasBackpressure;
+            var contractViolation = status[ci] == VesselCoverStatus.Violated && ecause is not VesselExpectationCause.DeadlineMissed;
+            if (touchingContestSeams.Count > 0 || contractViolation ||
                 (status[ci] == VesselCoverStatus.NotEstablished && (cause is VesselPhaseCause.Refusal || ecause is VesselExpectationCause.Refusal)) ||
                 blockedAtHorizon)
                 t.Add(VesselZoomTrigger.ContentionOrRefusal);
@@ -343,24 +345,43 @@ public static class VesselSegment
         }
 
         // Residuals: lane-level & passage-level activity outside established (or contractless) selected covers,
-        // plus unattributed world refusals.
-        var explainedMachines = new HashSet<int>();
-        var explainedLanes = new HashSet<VesselLaneRef>();
+        // plus unattributed world refusals. Explicit PartPath ranges credit their whole part; lane-only
+        // covers credit only the cells and pipes they actually observe (so same-machine disconnected activity
+        // still surfaces as a residual).
+        var explainedPartMachines = new HashSet<int>();
+        var explainedCells = new HashSet<(int Machine, int Cell)>();
+        var explainedPipes = new HashSet<(int Machine, int Pipe)>();
+        void CreditCover(int ci)
+        {
+            var c = covers[ci];
+            if (c.PartPath.Count > 0 && VesselOperators.Range(assembly, c.PartPath) is { } rng)
+                for (var mi = rng.Start; mi < rng.Start + rng.Count; mi++) explainedPartMachines.Add(mi);
+            foreach (var l in c.CoveredLanes)
+                CreditLane(ms, l, explainedCells, explainedPipes);
+            foreach (var p in c.Passages ?? [])
+            {
+                explainedPipes.Add((p.Machine, p.Pipe));
+                if (p.Machine >= 0 && p.Machine < ms.Count && p.Pipe >= 0 && p.Pipe < ms[p.Machine].Pipes.Count)
+                {
+                    var pipe = ms[p.Machine].Pipes[p.Pipe];
+                    explainedCells.Add((p.Machine, pipe.A));
+                    explainedCells.Add((p.Machine, pipe.B));
+                }
+            }
+            foreach (var k in c.Children ?? [])
+                if (eclipsed.Contains(k)) CreditCover(k);
+        }
         foreach (var s in selected)
         {
             if (s.Status is not (VesselCoverStatus.Established or VesselCoverStatus.NoContract))
                 continue;
-            foreach (var l in covers[s.Cover].CoveredLanes)
-                explainedLanes.Add(l);
-            foreach (var m in footprint[s.Cover])
-                explainedMachines.Add(m);
+            CreditCover(s.Cover);
         }
 
         var residuals = new List<VesselResidual>();
         foreach (var (mi, cell, slot) in cellSlots)
         {
-            var laneRef = new VesselLaneRef(mi, new VesselRef(VesselRefKind.Cell, cell));
-            if (explainedMachines.Contains(mi) || explainedLanes.Contains(laneRef))
+            if (explainedPartMachines.Contains(mi) || explainedCells.Contains((mi, cell)))
                 continue;
             var ticks = new List<int>();
             for (var t = 1; t < trace.Rows.Count; t++)
@@ -369,11 +390,14 @@ public static class VesselSegment
                     ticks.Add(t);
             }
             if (ticks.Count > 0)
-                residuals.Add(new VesselResidual(mi, laneRef.Ref, null, ticks, VesselResidualReason.UncoveredActivity, null));
+                residuals.Add(new VesselResidual(mi, new VesselRef(VesselRefKind.Cell, cell), null, ticks, VesselResidualReason.UncoveredActivity, null));
         }
         foreach (var (mi, pipe, pslot) in pipeSlots)
         {
-            if (explainedMachines.Contains(mi))
+            if (explainedPartMachines.Contains(mi) || explainedPipes.Contains((mi, pipe)))
+                continue;
+            var p = ms[mi].Pipes[pipe];
+            if (explainedCells.Contains((mi, p.A)) && explainedCells.Contains((mi, p.B)))
                 continue;
             // Only emit a passage residual when no cell residual already flagged this machine.
             if (residuals.Any(r => r.Machine == mi && r.Reason == VesselResidualReason.UncoveredActivity))
@@ -402,6 +426,45 @@ public static class VesselSegment
                     (altTraces.Count > 0 ? $", +{altTraces.Count} alternative binding(s)" : "");
         return new VesselSegmentResult(selected, [.. eclipsed], [.. reopened], [.. all], residuals, query.Horizon, trace.Revision, null,
             $"{covers.Count} cover(s), {selected.Count} selected, horizon {query.Horizon}{extra}: this recorded run only");
+    }
+
+    private static void CreditLane(
+        IReadOnlyList<VesselMachine> ms,
+        VesselLaneRef lane,
+        HashSet<(int Machine, int Cell)> cells,
+        HashSet<(int Machine, int Pipe)> pipes)
+    {
+        if (lane.Machine < 0 || lane.Machine >= ms.Count)
+            return;
+        var m = ms[lane.Machine];
+        void CreditAtom(string? atom)
+        {
+            if (atom is null || !VesselText.TryParseAtom(atom, out var kind, out var idx))
+                return;
+            if (kind == 'n' && idx < m.Cap.Count)
+                cells.Add((lane.Machine, idx));
+            else if (kind is 't' or 'f' or 'b' or 'd' && idx < m.Pipes.Count)
+            {
+                pipes.Add((lane.Machine, idx));
+                cells.Add((lane.Machine, m.Pipes[idx].A));
+                cells.Add((lane.Machine, m.Pipes[idx].B));
+            }
+        }
+        switch (lane.Ref.Kind)
+        {
+            case VesselRefKind.Cell:
+                cells.Add((lane.Machine, lane.Ref.Index));
+                break;
+            case VesselRefKind.Landmark when lane.Ref.Index >= 0 && lane.Ref.Index < m.Marks.Count:
+                var mk = m.Marks[lane.Ref.Index];
+                CreditAtom(mk.Atom);
+                CreditAtom(mk.MarkAtom);
+                if (mk.PathCell is { } pc) cells.Add((lane.Machine, pc));
+                break;
+            case VesselRefKind.Goal when lane.Ref.Index >= 0 && lane.Ref.Index < m.Goals.Count:
+                CreditLane(ms, new VesselLaneRef(lane.Machine, m.Goals[lane.Ref.Index].Ref), cells, pipes);
+                break;
+        }
     }
 
     private sealed record BoundSeam(VesselSlotRef Slot, int Peer, int Lane);
