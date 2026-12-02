@@ -50,3 +50,35 @@ All three agreed that stacking 3–5 functional hints onto a coarse root reliabl
 3. **Relative scale calibration** — anchoring capacities/rates against a reference body (e.g., *"person-sized"*) rather than bare integers.
 4. **Spatial geometry & material qualia** — open-top vs. walls, over/under crossings, tilt/gravity, and substance distinctions.
 5. **Reusable / hierarchical sub-machine instantiation & symbolic local naming** — calling composed templates (*Door*, *Room*) without manual flattening and renumbering.
+
+
+---
+
+## Inquiry 2: Nouns as Potential Flow, Steady States, Verbs & Scale (2026-12-01)
+
+Follow-up takes and pushback on *"An Object Is Frozen Potential Flow"*, *plastic toy apple*, *stream*, *verbs seeking structure*, and *affordance-driven scale*:
+- **Codex:** [`inquiry2_nouns_verbs_scale_codex.md`](inquiry2_nouns_verbs_scale_codex.md)
+- **Claude:** [`inquiry2_nouns_verbs_scale_claude.md`](inquiry2_nouns_verbs_scale_claude.md)
+- **Antigravity:** [`inquiry2_nouns_verbs_scale_agy.md`](inquiry2_nouns_verbs_scale_agy.md)
+
+**Key refinements:**
+- Upgrade *"object = frozen flow"* to **noun = stable boundary/pattern at a resolution** (quiescent like *box*, steady-state like *stream*, restraint-defined like *wall*, or whole bounded episode like *explosion*).
+- Clarify nouns as **defeasible default expectation bundles** (intended utility for artifacts + physical/ecological expectations for natural kinds like *leaves*), separating *"what it is"* from live deviations (*broken bucket*) and contextual slot reuse (*sitting on a box*).
+- **Scale** combines **body-relative containment flips** (*agent carries bucket* vs. *pool contains agent*) with **ratio ladders (`k:1`) and physical capability cliffs**.
+
+---
+
+## Inquiry 3: Literature Deep Dive & Layer-2 Frame Architecture (2026-12-02)
+
+Prompt: [`inquiry3_prompt.md`](inquiry3_prompt.md)
+
+Full unhurried research reports across FrameNet, Beth Levin, Talmy, Pustejovsky, Moens & Steedman, Schank, Lehnert, Forbus (QPT), Image Schemas, Barsalou, Langacker, Zacks, and Wiring-Diagram Operads / Open Petri Nets:
+- **Codex (35 KB):** [`inquiry3_frames_literature_codex.md`](inquiry3_frames_literature_codex.md)
+- **Claude (60 KB, live `VesselVerifier`-checked blocks):** [`inquiry3_frames_literature_claude.md`](inquiry3_frames_literature_claude.md)
+- **Antigravity (42 KB):** [`inquiry3_frames_literature_agy.md`](inquiry3_frames_literature_agy.md)
+
+### Core Three-Way Convergence
+1. **Tight starter basis (~24–28 frames across 7 families, NOT FrameNet's ~1,200):** Codex (25), Claude (28), and Antigravity (24) independently converged on almost the exact same ~25 meso-level frames plus **6–7 executable frame-to-frame operators** (`NEST/Subframe`, `CHAIN/Precedes`, `VIEW/Perspective_on`, `DRIVE/Causative–Inchoative`, `REFINE/Specializes`, `OBSERVE/Uses`, plus `Deviates_from`).
+2. **Temporal compression without tick-counting is already native to `VESSEL-3`:** Moens & Steedman's Event Nucleus (*Preparatory → Culmination → Consequent State*) + Forbus's QPT Episodes map directly onto **`VESSEL-3`'s 4-state ODV word** (`-`, `-0`/`+0`, `+`, `?`) published on a profiled landmark—**anchored on an affected role that persists through the consequent state, never on a transient conduit** (empirically verified by Claude's seamed `DELIVER` trace where the carrier's `L @1` drops to `?` after handoff!).
+3. **Crystallization = Operadic Wiring + Encapsulation + Soundness Certificate:** Wire via `VesselStitch`, profile via `O`/`M -` (`VIEW`), abstract & certify via `VesselOutcomeTable` (stutter-insensitive phase automaton), and keep `VesselStitchWitness` so `Reopen` zooms into micro-ticks *only* on contention, marginal fit, mid-episode perturbation, or timing/quantity questions.
+4. **Suggested First Proof-of-Concept Experiment (unanimous between Codex & Claude):** Crystallize **`DELIVER`** (arrival vs. acceptance, fused vs. seamed, *send / deliver / receive* as `VIEW`s of one body) using **only existing `VESSEL-3` runtime surfaces** before adding any new syntax.
