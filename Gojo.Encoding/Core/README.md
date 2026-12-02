@@ -15,6 +15,7 @@ Existing experiments retain their original code and results.
 | Packed encoding | ODV words, positional constant buckets, owner-local bindings and ports, tuple laws, uncertain supports, Boolean token passages, ordered routes, family templates and codecs | [Packed](Packed/README.md) |
 | Native relation encoding | Finite laws and compiled plans, observation and refinement, choices, packet transport, conditional passages, timing, repetition, ordering, motion, curves, bands and periodic cells | [Native](Native/README.md) |
 | Composition | Exposed path ports and permission-controlled routing; chronological construction reads that distinguish a continuous bend, later attachment, outward branch and arriving stop | [Composition](Composition/README.md) |
+| Vessel (`VESSEL-3` + Layer-2 Core) | Discrete cell/pipe/gauge/port machines, atomic one-taker stitching, nested assembly witnesses and loss-reporting `Reopen`, role-aligned projection and two-lane phase contracts, two-part passive expectation machines, replayable derivation provenance, and scoped `REFINE` checks | [Vessel](Vessel/README.md) |
 
 These are implemented, tested mechanisms with stated contracts. Their inclusion
 does not make every modeling choice a universal Gojo rule. The numeric kernel
@@ -73,6 +74,7 @@ Reference `Gojo.Encoding/Gojo.Encoding.csproj`, then import the relevant namespa
 using Gojo.Encoding.Core.Packed;
 using Gojo.Encoding.Core.Native;
 using Gojo.Encoding.Core.Composition;
+using Gojo.Encoding.Core.Vessel;
 ```
 
 Use only the families needed by the experiment. The
@@ -116,9 +118,9 @@ learned preferences, renderers, galleries, and experimental geometric receivers
 remain with their experiments. The general workspace runtime, automatic
 crystallization, and universal native-to-packed lowering remain incomplete.
 The [plane-law proposal](../../Gojo/docs/GojoEncodingConsolidation-2026-11.md)
-and [`Gojo.EncodingC`](../../Gojo.EncodingC/README.md), which replaced
-`Gojo.EncodingB`, are exploratory and have not been adopted as the common
-substrate by this consolidation.
+and the remaining exploratory parts of [`Gojo.EncodingC`](../../Gojo.EncodingC/README.md)
+(such as `VesselProbeGen`, `VesselSegment`, domain fixture libraries, and blind
+harnesses) remain experimental and outside the core.
 
 This organization follows the [canonical prompt](../../Gojo/docs/GojoSystemPrompt.md).
 The prompt and current tests govern semantics; this inventory is a reuse guide.
