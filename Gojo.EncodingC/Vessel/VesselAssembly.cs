@@ -305,6 +305,20 @@ public static class VesselAssemble
 
         if (bindings.Count > 0)
         {
+            // Refuse plugging a socket onto a passive proxy reader that already observes this machine
+            // (prevents turning a passive expectation into a causal feedback loop via TryEdit).
+            foreach (var b in bindings)
+            {
+                if (b.Kind != VesselSlotKind.Socket || b.Peer < 0 || b.Peer >= before.Count)
+                    continue;
+                var peer = before[b.Peer];
+                var readsBack = peer.Proxy.Any(kv =>
+                    !kv.Value.Formal && kv.Value.Peer == b.Machine
+                    && !peer.Pipes.Any(p => p.A == kv.Key || p.B == kv.Key));
+                if (readsBack)
+                    return Refuse($"M{b.Machine} socket K{b.Slot} may not read M{b.Peer}, which passively observes M{b.Machine}");
+            }
+
             var stitched = VesselStitch.Stitch(copy, bindings);
             if (!stitched.Ok)
                 return new(null, stitched.Refusals);
@@ -327,6 +341,19 @@ public static class VesselAssemble
             if (!beforeContested.TryGetValue(owner, out var prev) || count > prev)
                 return Refuse($"M{owner.Machine} cell {owner.Cell}: edit created a contested taker ({count} takers)");
         }
+        // A bound proxy that no pipe touched is a reader (an Observe-attached observer or a
+        // passive expectation). An edit may not turn it into a taker or offerer, even when
+        // the owner cell has no other taker yet: that would change what the seam is.
+        foreach (var (cell, ep) in before[machine].Proxy)
+        {
+            if (ep.Formal)
+                continue;
+            var touchedBefore = before[machine].Pipes.Any(p => p.A == cell || p.B == cell);
+            var touchedAfter = copy[machine].Pipes.Any(p => p.A == cell || p.B == cell);
+            if (!touchedBefore && touchedAfter)
+                return Refuse($"M{machine} proxy cell {cell} reads M{ep.Peer} without taking; an edit may not turn a reader into a taker");
+        }
+
         return new(new(copy, assembly.Witness), []);
     }
 
