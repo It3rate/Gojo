@@ -78,7 +78,8 @@ public sealed record VesselPhaseEvidence(
     VesselPhaseState? Final,
     int Horizon,
     uint Revision,
-    string Scope);
+    string Scope,
+    uint WorldRevision = 0);
 
 /// <summary>Minimal contract-first phase checker (Stage 0).</summary>
 public static class VesselPhase
@@ -104,7 +105,7 @@ public static class VesselPhase
         var horizon = trace.Rows.Count == 0 ? 0 : trace.Rows.Count - 1;
         var scope = $"revision {trace.Revision:x8}, {trace.Projection.Lanes.Count} projected lanes, horizon {horizon}: this recorded run only";
         VesselPhaseEvidence E(VesselPhaseVerdict v, VesselPhaseCause c, int? tick, VesselPhaseState? at, VesselPhaseState? fin) =>
-            new(v, c, tick, at, fin, horizon, trace.Revision, scope);
+            new(v, c, tick, at, fin, horizon, trace.Revision, scope, trace.WorldRevision);
 
         if (trace.Refusal is not null)
         {

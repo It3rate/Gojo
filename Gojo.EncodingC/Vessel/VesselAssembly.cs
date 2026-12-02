@@ -55,11 +55,8 @@ public sealed record VesselAssemblyReopenResult(
     IReadOnlyList<VesselAssembly> Parts,
     IReadOnlyList<string> Losses);
 
-/// <summary>Offset-remapping composition of already-composed worlds (Stage 0).
-/// <see cref="Place(IReadOnlyList{VesselAssembly})"/> concatenates parts, moving every bound
-/// proxy and socket endpoint by its part's offset; <see cref="Combine"/> then binds cross-part
-/// seams atomically through <see cref="VesselStitch.Stitch"/>, so the one-taker law and
-/// lane-kind checks see the whole combined world, including seams the parts already carried.</summary>
+/// <summary>Offset-remapping composition, loss-safe reopening, and edit-consistent mutation
+/// over flat compiled VESSEL-3 assemblies (Stages 0–1).</summary>
 public static class VesselAssemble
 {
     public static VesselAssemblyResult Place(params VesselAssembly[] parts) =>
@@ -145,19 +142,26 @@ public static class VesselAssemble
     }
 
     /// <summary>Reopens one level of a composed assembly: lifts top-level seams via
-    /// <see cref="VesselStitch.Reopen"/>, slices the parts back to local indices using
-    /// local-coordinate <see cref="VesselAssemblyWitness.Inner"/> witnesses, and records any
-    /// stray cross-part endpoint or live-state drift in <see cref="VesselAssemblyReopenResult.Losses"/>
-    /// rather than silently shifting to a negative or foreign peer.</summary>
+    /// <see cref="VesselStitch.Reopen"/> (preserving live-state &amp; moved-stock loss reports),
+    /// slices the parts back to local indices using local-coordinate
+    /// <see cref="VesselAssemblyWitness.Inner"/> witnesses, and quarantines any stranded
+    /// cross-part endpoint to <c>Peer = -1</c> while recording the original peer in
+    /// <see cref="VesselAssemblyReopenResult.Losses"/> so it can never silently alias a local machine.</summary>
     public static VesselAssemblyReopenResult Reopen(VesselAssembly assembly)
     {
         var losses = new List<string>();
-        IReadOnlyList<VesselMachine> reopened = assembly.Machines.Select(m => m.Clone()).ToList();
+        IReadOnlyList<VesselMachine> reopened;
         if (assembly.Witness.Seams is { } seamWitness)
         {
-            var r = VesselStitch.Reopen(reopened, seamWitness);
+            var r = VesselStitch.Reopen(assembly.Machines, seamWitness);
             reopened = r.Machines;
             losses.AddRange(r.Losses);
+        }
+        else
+        {
+            if (assembly.Machines.Any(m => m.State is not null))
+                losses.Add("live state is not carried into the reopened templates");
+            reopened = assembly.Machines.Select(m => m.Clone()).ToList();
         }
 
         if (assembly.Witness.Parts.Count == 0)
@@ -185,7 +189,10 @@ public static class VesselAssemble
                         continue;
                     var localPeer = ep.Peer - range.Start;
                     if (localPeer < 0 || localPeer >= range.Count)
+                    {
                         losses.Add($"part {pi} M{local} proxy cell {cell}: drifted cross-part peer M{ep.Peer} outside [{range.Start}, {range.Start + range.Count})");
+                        m.Proxy[cell] = ep with { Peer = -1 };
+                    }
                     else
                         m.Proxy[cell] = new VesselEndpoint(localPeer, ep.Lane);
                 }
@@ -196,7 +203,10 @@ public static class VesselAssemble
                         continue;
                     var localPeer = ep.Peer - range.Start;
                     if (localPeer < 0 || localPeer >= range.Count)
+                    {
                         losses.Add($"part {pi} M{local} socket K{j}: drifted cross-part peer M{ep.Peer} outside [{range.Start}, {range.Start + range.Count})");
+                        m.Sockets[j] = ep with { Peer = -1 };
+                    }
                     else
                         m.Sockets[j] = new VesselEndpoint(localPeer, ep.Lane);
                 }
@@ -205,6 +215,157 @@ public static class VesselAssemble
             parts.Add(new VesselAssembly(slice, inner));
         }
         return new VesselAssemblyReopenResult(parts, losses);
+    }
+
+    /// <summary>Edits a cloned template while guarding every witnessed seam and implicit leaf
+    /// endpoint structurally: refuses drift, publication/orientation changes on referenced lanes,
+    /// turning an exported owner cell into a proxy, or introducing a new contested taker.
+    /// Newly plugged formal slots are validated through <see cref="VesselStitch.Stitch"/> and
+    /// appended to the top-level witness so <see cref="Reopen"/> lifts them cleanly.</summary>
+    public static VesselAssemblyResult TryEdit(VesselAssembly assembly, int machine, string edit)
+    {
+        static VesselAssemblyResult Refuse(string why) => new(null, [new(-1, why)]);
+        if (machine < 0 || machine >= assembly.Machines.Count)
+            return Refuse($"machine {machine} does not exist");
+
+        var before = assembly.Machines;
+        var copy = before.Select(m => m.Clone()).ToList();
+        if (!VesselEdits.TryApply(copy[machine], edit, out var refusal))
+            return Refuse(refusal ?? "edit refused");
+
+        // Pre-check that every witnessed seam still matches its incoming boundary.
+        foreach (var seam in Seams(assembly.Witness))
+        {
+            if (seam.Machine < 0 || seam.Machine >= before.Count ||
+                seam.Peer < 0 || seam.Peer >= before.Count)
+                return Refuse("witness references a missing machine");
+            var own = before[seam.Machine];
+            var peer = before[seam.Peer];
+            var expected = new VesselEndpoint(seam.Peer, seam.PeerLane);
+            if (!TryEndpoint(own, seam.Kind, seam.Slot, out var found) || found != expected ||
+                peer.Orient != seam.PeerOrient || own.Orient != seam.MachineOrient ||
+                seam.PeerLane < 0 || seam.PeerLane >= peer.Port.Count ||
+                (seam.Publication is { } published && peer.Port[seam.PeerLane] != published))
+                return Refuse($"witnessed seam M{seam.Machine} slot {seam.Slot} no longer matches its boundary");
+        }
+
+        string? EndpointProblem(int own, VesselSlotKind kind, int slot, VesselEndpoint old, VesselEndpoint next)
+        {
+            if (old.Formal)
+                return null;
+            if (old != next)
+                return $"M{own} {kind} slot {slot}: edit changed a bound seam";
+            if (old.Peer < 0 || old.Peer >= before.Count)
+                return null;
+            var a = before[old.Peer];
+            var b = copy[old.Peer];
+            if (old.Lane >= 0 && old.Lane < a.Port.Count)
+            {
+                if (old.Lane >= b.Port.Count || a.Port[old.Lane] != b.Port[old.Lane])
+                    return $"M{old.Peer} lane {old.Lane}: edit changed a seamed publication";
+                var pub = a.Port[old.Lane];
+                if (pub.Kind == VesselRefKind.Cell && !a.Proxy.ContainsKey(pub.Index) && b.Proxy.ContainsKey(pub.Index))
+                    return $"M{old.Peer} cell {pub.Index}: edit turned an exported owner cell into a proxy";
+            }
+            if (a.Orient != b.Orient || before[own].Orient != copy[own].Orient)
+                return $"M{own} {kind} slot {slot}: edit changed seam orientation";
+            return null;
+        }
+
+        for (var mi = 0; mi < before.Count; mi++)
+        {
+            for (var j = 0; j < before[mi].Sockets.Count; j++)
+                if (EndpointProblem(mi, VesselSlotKind.Socket, j, before[mi].Sockets[j], copy[mi].Sockets[j]) is { } why)
+                    return Refuse(why);
+            foreach (var (cell, ep) in before[mi].Proxy)
+                if (EndpointProblem(mi, VesselSlotKind.Proxy, cell, ep, copy[mi].Proxy[cell]) is { } why)
+                    return Refuse(why);
+        }
+
+        // Convert any newly bound non-formal endpoint into a witnessed VesselStitch binding.
+        var bindings = new List<VesselBinding>();
+        var edited = copy[machine];
+        for (var j = 0; j < edited.Sockets.Count; j++)
+        {
+            var ep = edited.Sockets[j];
+            if (!ep.Formal && (j >= before[machine].Sockets.Count || before[machine].Sockets[j].Formal))
+            {
+                bindings.Add(new(machine, VesselSlotKind.Socket, j, ep.Peer, ep.Lane));
+                edited.Sockets[j] = VesselEndpoint.Unbound;
+            }
+        }
+        foreach (var (cell, ep) in edited.Proxy.ToArray())
+        {
+            if (!ep.Formal && (!before[machine].Proxy.TryGetValue(cell, out var prior) || prior.Formal))
+            {
+                bindings.Add(new(machine, VesselSlotKind.Proxy, cell, ep.Peer, ep.Lane));
+                edited.Proxy[cell] = VesselEndpoint.Unbound;
+            }
+        }
+
+        if (bindings.Count > 0)
+        {
+            var stitched = VesselStitch.Stitch(copy, bindings);
+            if (!stitched.Ok)
+                return new(null, stitched.Refusals);
+            var witness = assembly.Witness;
+            if (stitched.Witness is { Seams.Count: > 0 } added)
+                witness = witness with
+                {
+                    Seams = new(copy.Count, [.. (witness.Seams?.Seams ?? []).Concat(added.Seams)
+                        .Select((s, i) => s with { Binding = i })])
+                };
+            return new(new(stitched.Machines, witness), []);
+        }
+
+        // Compare contested takers before vs after so pre-existing contests don't block unrelated edits,
+        // while any NEW or grown contest is refused atomically.
+        var beforeContested = ContestedOwners(before);
+        var afterContested = ContestedOwners(copy);
+        foreach (var (owner, count) in afterContested)
+        {
+            if (!beforeContested.TryGetValue(owner, out var prev) || count > prev)
+                return Refuse($"M{owner.Machine} cell {owner.Cell}: edit created a contested taker ({count} takers)");
+        }
+        return new(new(copy, assembly.Witness), []);
+    }
+
+    private static Dictionary<(int Machine, int Cell), int> ContestedOwners(IReadOnlyList<VesselMachine> machines)
+    {
+        var takers = new Dictionary<(int Machine, int Cell), int>();
+        for (var mi = 0; mi < machines.Count; mi++)
+        {
+            var m = machines[mi];
+            foreach (var (cell, ep) in m.Proxy)
+            {
+                if (ep.Formal || ep.Peer < 0 || ep.Peer >= machines.Count)
+                    continue;
+                if (!m.Pipes.Any(p => p.A == cell || p.B == cell))
+                    continue;
+                var peer = machines[ep.Peer];
+                if (ep.Lane < 0 || ep.Lane >= peer.Port.Count)
+                    continue;
+                var pub = peer.Port[ep.Lane];
+                if (pub.Kind != VesselRefKind.Cell || peer.Proxy.ContainsKey(pub.Index))
+                    continue;
+                var key = (ep.Peer, pub.Index);
+                takers[key] = takers.TryGetValue(key, out var c) ? c + 1 : 1;
+            }
+        }
+        return takers.Where(kv => kv.Value > 1).ToDictionary(kv => kv.Key, kv => kv.Value);
+    }
+
+    private static bool TryEndpoint(VesselMachine m, VesselSlotKind kind, int slot, out VesselEndpoint endpoint)
+    {
+        if (kind == VesselSlotKind.Proxy)
+            return m.Proxy.TryGetValue(slot, out endpoint);
+        if (slot >= 0 && slot < m.Sockets.Count)
+        {
+            endpoint = m.Sockets[slot];
+            return true;
+        }
+        endpoint = default;
+        return false;
     }
 
     /// <summary>Derived read: every remaining unbound formal slot (<c>K ?</c> or <c>C ?</c>)

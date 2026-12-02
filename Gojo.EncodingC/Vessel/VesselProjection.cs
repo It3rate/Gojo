@@ -80,7 +80,8 @@ public sealed record VesselProjectedTrace(
     IReadOnlyList<string> WorldRefusals,
     VesselTraceRefusalKind RefusalKind,
     string? Refusal,
-    uint Revision);
+    uint Revision,
+    uint WorldRevision = 0);
 
 /// <summary>A de-stuttered step: consecutive samples whose projected values did not
 /// change, unless a mark was passed between them or a selected passage carried nonzero
@@ -105,8 +106,9 @@ public static class VesselProject
     {
         var all = edits ?? [];
         var revision = Revision(machines, projection, ticks, all);
+        var worldRevision = WorldRevisionOf(machines, ticks, all);
         VesselProjectedTrace Refused(VesselTraceRefusalKind kind, string why) =>
-            new(projection, [], [], [], [], [], [], kind, why, revision);
+            new(projection, [], [], [], [], [], [], kind, why, revision, worldRevision);
 
         var copy = machines.Select(m => m.Clone()).ToList();
         foreach (var te in all)
@@ -188,7 +190,7 @@ public static class VesselProject
         }
         return new VesselProjectedTrace(
             projection, laneMeta, rows, jumped, passageRows,
-            openSlotNotes, worldRefusals, VesselTraceRefusalKind.None, null, revision);
+            openSlotNotes, worldRefusals, VesselTraceRefusalKind.None, null, revision, worldRevision);
     }
 
     /// <summary>Structurally separates pipes touching an unbound formal proxy (<c>C ?</c>)
@@ -273,6 +275,24 @@ public static class VesselProject
         }
         var formalSocket = r.Kind == VesselRefKind.Socket && m.Sockets[r.Index].Formal;
         return new VesselProjectedValue(VesselLaneValue.Word(m.Word(r, m.State!)), formalSocket);
+    }
+
+    /// <summary>Projection-independent FNV-1a over the written program, horizon, and probe edits.
+    /// Two separate VIEW projections over the exact same run share this fingerprint.</summary>
+    public static uint WorldRevisionOf(
+        IReadOnlyList<VesselMachine> machines,
+        int ticks,
+        IReadOnlyList<VesselTimedEdit> edits)
+    {
+        var text = VesselText.Write(machines, ticks)
+            + string.Concat(edits.Select(e => $"\n{e.MachineIndex}@{e.AtTick}:{e.Edit}"));
+        var h = 2166136261u;
+        foreach (var ch in text)
+        {
+            h ^= ch;
+            h *= 16777619u;
+        }
+        return h;
     }
 
     /// <summary>FNV-1a over the written program, projected lanes/passages, and probe edits:
