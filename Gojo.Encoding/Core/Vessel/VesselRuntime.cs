@@ -1320,6 +1320,7 @@ public static class VesselVerifier
         IReadOnlyList<VesselTimedEdit>? edits = null,
         bool check = false)
     {
+        machines = machines.Select(m => m.Clone()).ToList();
         var editList = edits ?? [];
         var output = new List<string>();
         var ok = true;

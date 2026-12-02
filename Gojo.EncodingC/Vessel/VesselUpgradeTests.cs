@@ -558,6 +558,41 @@ public sealed class VesselUpgradeTests
     }
 
     [Fact]
+    public void RunSpecimenDoesNotMutateCallerMachines()
+    {
+        var prog = VesselParser.Parse("""
+            V 3
+            T 10
+            M
+            C 6 6
+            C 8 0
+            C 8 0
+            P 0-1 1
+            P~ 1-2 8 ^L0:+
+            L n1 5
+            L n2 0
+            O L0 L1
+            """);
+
+        var baseRun = VesselVerifier.RunSpecimen(prog.Ticks, prog.Machines, check: true);
+        Assert.True(baseRun.Ok);
+
+        var cutRun = VesselVerifier.RunSpecimen(prog.Ticks, prog.Machines, [new VesselTimedEdit(0, 0, "cut 0")], check: false);
+        Assert.True(cutRun.Ok);
+
+        Assert.True(prog.Machines[0].Pipes[0].Active);
+        Assert.False(prog.Machines[0].Pipes[1].Active);
+        Assert.Null(prog.Machines[0].State);
+
+        var assm = VesselAssembly.Of(prog);
+        var trace = VesselOperators.View(assm, new VesselProjection(VesselOperators.Face(assm)), prog.Ticks);
+        Assert.Null(trace.Refusal);
+        Assert.Equal("{-0,+0}", trace.Rows[2][1].Value.ToString());
+        Assert.Equal("{-0,+0}", trace.Rows[6][1].Value.ToString());
+        Assert.Equal("+", trace.Rows[7][1].Value.ToString());
+    }
+
+    [Fact]
     public void LiveAddedLandmarkEvaluatesImmediatelyForNextTickRecruitment()
     {
         var prog = VesselParser.Parse("""
