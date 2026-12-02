@@ -2,7 +2,7 @@
 
 A compact, label-free physical encoding format and standalone C# reference runtime (with Python parity script) for representing degenerate conceptual machines in Gojo.
 
-> **Status:** Standalone reference substrate inside `Gojo.EncodingC.Vessel` (zero invasive coupling to `Gojo.EncodingC`'s `Engine`/`Store` internals yet; codec tests verify 100% parity with `Sides` and `Odv`). This layout gives `VESSEL-3` room to grow its specification, specimen library, and C# tests before designing native `EncodingC` lowering.
+> **Status:** The hardened Layer-1 `VESSEL-3` kernel and Stage 0–2 Layer-2 core now live exclusively in [`Gojo.Encoding/Core/Vessel`](../../Gojo.Encoding/Core/Vessel/README.md) (`namespace Gojo.Encoding.Core.Vessel;`), referenced directly by `Gojo.EncodingC`. This directory holds the experimental Stage-3 diagnostics (`VesselProbeGen`, `VesselSegment`), full xUnit test suites, specification docs, specimen libraries, and `NextRound/` research archive.
 
 ## Core Design
 - **One physical law:** Conserved integer units in bounded cells (`C`) move along oriented, width-limited pipes (`P`) with start-of-tick room and fair Propp rotor arbitration.
@@ -17,14 +17,10 @@ A compact, label-free physical encoding format and standalone C# reference runti
 - [`NextRound/`](NextRound/) — Working area for higher-level composition, nouns/affordances, idea segmentation, and degenerate phrases, starting with the 3-model conceptual inquiry ([`NextRound/README.md`](NextRound/README.md)).
 - [`summarize_composition_guide_assessment.md`](summarize_composition_guide_assessment.md) — Master 3-agent cross-reviewed assessment of `summarize-composition-guide.md` (summary, pros/cons, Adopt/Defer/Reject verdicts, and fit with our existing layered architecture).
 - [`perspective_and_synthesis.md`](perspective_and_synthesis.md) — Distilled design principles (focus cursor, Swap Test, trolley split, carrier-optional encoding, fragment retrieval) and 4-stage roadmap for upcoming `Vessel` / `EncodingC` synthesis.
-- **C# Reference Runtime & xUnit Suite (`Gojo.EncodingC.Vessel`):**
-  - [`VesselWords.cs`](VesselWords.cs) — 4-state ODV side words, 4-bit supports, and `OdvAddMask`/`Agree` matching `Sides.cs` & `Odv.cs`.
-  - [`VesselModel.cs`](VesselModel.cs) — Strongly-typed AST/model and `VesselParser` (including Markdown ```` ```vessel ```` block extraction).
-  - [`VesselRuntime.cs`](VesselRuntime.cs) — `VesselMachine`, lockstep `VesselWorld` (one-taker proxy cells, formal unbound `C ?`/`K ?` slots, reoriented sockets, Propp rotors), and `VesselVerifier` (renumbering, signed-flow & path reorientation, accounting, and agreement checks).
-  - [`VesselText.cs`](VesselText.cs) & [`VesselEdits.cs`](VesselEdits.cs) — Shared non-throwing parser/round-trip writer and atomic incremental `VesselEdits.TryApply` (step-by-step construction & live state sync with refusal-as-data).
-  - [`VesselCompare.cs`](VesselCompare.cs) & [`VesselOutcomeTable.cs`](VesselOutcomeTable.cs) — Non-publishing `VesselWatch` recorder, 4-verdict pairwise comparison (`Identical`/`Refines`/`Diverges`/`Incomparable`), and isolated multi-branch speculation table with grouped earliest-separation witnesses.
-  - [`VesselStitch.cs`](VesselStitch.cs) & [`VesselPartialIndex.cs`](VesselPartialIndex.cs) — Atomic all-or-none multi-port composition with `VesselStitchWitness` / `Reopen` drift checks, and bounded recorded-derivation prefix & owed-role partial index.
-  - [`VesselTests.cs`](VesselTests.cs), [`VesselUpgradeTests.cs`](VesselUpgradeTests.cs) & [`VesselLibraryTests.cs`](VesselLibraryTests.cs) — xUnit conformance, upgrade, and library suites covering `Sides.Agree` 64-triple parity, all 20 blind examples, T+1 edits, signed-flow reorientation, stitching, speculation, partial completion lookup, all 210 master primitives (`key` + `blind`), duplicate guards, and behavioral witnesses.
+- **C# Experimental Stage-3 Diagnostics & xUnit Suites (referencing `Gojo.Encoding.Core.Vessel`):**
+  - Core runtime & Stage 0–2 primitives (`VesselWords`, `VesselModel`, `VesselRuntime`, `VesselText`, `VesselEdits`, `VesselCompare`, `VesselOutcomeTable`, `VesselStitch`, `VesselPartialIndex`, `VesselAssembly`, `VesselProjection`, `VesselCandidates`, `VesselPhase`, `VesselOperators`, `VesselExpectation`, `VesselRefine`) live in [`Gojo.Encoding/Core/Vessel/`](../../Gojo.Encoding/Core/Vessel/).
+  - [`VesselProbeGen.cs`](VesselProbeGen.cs) & [`VesselSegment.cs`](VesselSegment.cs) — Experimental Stage-3 bounded perturbation generator and question-relative selective segmenter.
+  - [`VesselTests.cs`](VesselTests.cs), [`VesselUpgradeTests.cs`](VesselUpgradeTests.cs), [`VesselLibraryTests.cs`](VesselLibraryTests.cs), [`VesselStage0Tests.cs`](VesselStage0Tests.cs), [`VesselStage1Tests.cs`](VesselStage1Tests.cs), [`VesselStage2Tests.cs`](VesselStage2Tests.cs), & [`VesselStage3Tests.cs`](VesselStage3Tests.cs) — Full xUnit conformance, upgrade, library, and Stage 0–3 test suites running directly against `Gojo.Encoding.Core.Vessel`.
 - **Python CLI Reference:** [`vessel_verify.py`](vessel_verify.py) & [`test_vessel.py`](test_vessel.py) — Standalone CLI runner (`--check`, `--edit`) matching the C# runtime.
 - [`examples/`](examples/) — **20 verified, strictly label-free specimens** paired with separate answer keys:
   - [`examples/core_blind.md`](examples/core_blind.md) & [`examples/core_key.md`](examples/core_key.md) — 4 core ODV/orientation specimens (Cylinder vs. Möbius Strip, Reversible Hourglass, Canal Lock, 9-line Hysteresis Siphon).

@@ -1,3 +1,5 @@
+using Gojo.Encoding.Core.Vessel;
+
 namespace Gojo.EncodingC.Vessel;
 
 /// <summary>A candidate frame cover over an assembly. <paramref name="Id"/> is a lens for

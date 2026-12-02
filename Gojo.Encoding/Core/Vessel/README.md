@@ -89,9 +89,10 @@ expectation = ordinary passive VESSEL-3 observer attached via Observe + causal u
 
 Promoted on 2 December 2026 from `Gojo.EncodingC/Vessel` (at commit `913caf7f`,
 Stages 0–2 + Layer-1 kernel, 16 domain-independent source files, namespace
-updated to `Gojo.Encoding.Core.Vessel`). The source experiment in
-`Gojo.EncodingC/Vessel` remains intact with its fixture libraries, probe
-generator, segmenter, and blind-challenge harnesses.
+`Gojo.Encoding.Core.Vessel`). `Gojo.EncodingC` now references this project
+directly as the **single** `VESSEL-3` + Layer-2 Core runtime, while retaining
+its fixture libraries, experimental Stage-3 diagnostics (`VesselProbeGen`,
+`VesselSegment`), and full xUnit/blind-challenge suites.
 
 Standalone conformance tests live in
 [VesselCoreTests.cs](../../../Tests/Gojo.Encoding.Core.Tests/VesselCoreTests.cs).

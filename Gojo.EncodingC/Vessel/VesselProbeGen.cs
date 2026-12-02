@@ -1,3 +1,5 @@
+using Gojo.Encoding.Core.Vessel;
+
 namespace Gojo.EncodingC.Vessel;
 
 /// <summary>The fixed perturbation vocabulary. Each kind targets one structural role.</summary>

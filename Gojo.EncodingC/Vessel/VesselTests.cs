@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using Gojo.Encoding.Core.Vessel;
 using Xunit;
 
 namespace Gojo.EncodingC.Vessel.Tests;

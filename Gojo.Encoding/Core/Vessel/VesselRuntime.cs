@@ -42,7 +42,7 @@ public sealed class VesselMachine
     internal int? GlobalCell(int localCell) =>
         World is not null && World.Gid.TryGetValue((MachineIndex, localCell), out var g) ? g : null;
 
-    internal int? Count(int localCell)
+    public int? Count(int localCell)
     {
         var g = GlobalCell(localCell);
         return g is null ? null : World!.Count(g.Value);
