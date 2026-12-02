@@ -82,3 +82,12 @@ Full unhurried research reports across FrameNet, Beth Levin, Talmy, Pustejovsky,
 2. **Temporal compression without tick-counting is already native to `VESSEL-3`:** Moens & Steedman's Event Nucleus (*Preparatory → Culmination → Consequent State*) + Forbus's QPT Episodes map directly onto **`VESSEL-3`'s 4-state ODV word** (`-`, `-0`/`+0`, `+`, `?`) published on a profiled landmark—**anchored on an affected role that persists through the consequent state, never on a transient conduit** (empirically verified by Claude's seamed `DELIVER` trace where the carrier's `L @1` drops to `?` after handoff!).
 3. **Crystallization = Operadic Wiring + Encapsulation + Soundness Certificate:** Wire via `VesselStitch`, profile via `O`/`M -` (`VIEW`), abstract & certify via `VesselOutcomeTable` (stutter-insensitive phase automaton), and keep `VesselStitchWitness` so `Reopen` zooms into micro-ticks *only* on contention, marginal fit, mid-episode perturbation, or timing/quantity questions.
 4. **Suggested First Proof-of-Concept Experiment (unanimous between Codex & Claude):** Crystallize **`DELIVER`** (arrival vs. acceptance, fused vs. seamed, *send / deliver / receive* as `VIEW`s of one body) using **only existing `VESSEL-3` runtime surfaces** before adding any new syntax.
+
+
+---
+
+## Milestone Plan Synthesis (2-Phase Cross-Review, 2026-12-02)
+
+- **Unified Recommended Roadmap:** [`milestone_unified_plan.md`](milestone_unified_plan.md)
+- **Phase 1 Plans:** [`milestone_plan_codex.md`](milestone_plan_codex.md) · [`milestone_plan_claude.md`](milestone_plan_claude.md) · [`milestone_plan_agy.md`](milestone_plan_agy.md) (prompt: [`milestone_plan_prompt.md`](milestone_plan_prompt.md))
+- **Phase 2 Cross-Reviews:** [`milestone_review_codex.md`](milestone_review_codex.md) · [`milestone_review_claude.md`](milestone_review_claude.md) · [`milestone_review_agy.md`](milestone_review_agy.md) (prompt: [`milestone_plan_review_prompt.md`](milestone_plan_review_prompt.md))
