@@ -1,0 +1,26 @@
+# M3b Blind-24 Live Engine Ground-Truth Verification
+
+- **C1** (codex): `[C1 / codex] ParseOk=True CoreRef=None IdRef=0 StructRef=0 UnitTx=7 End=[M0.c1=(3) M0.c2=(3)]`
+- **C2** (codex): `[C2 / codex] ParseOk=True CoreRef=None IdRef=0 StructRef=0 UnitTx=2 End=[M0.c0=(0,2) M0.c1=(0,2) M0.c2=(4,0) M0.c3=(0,0)]`
+- **C3** (codex): `[C3 / codex] ParseOk=True CoreRef=None IdRef=0 StructRef=0 UnitTx=4 End=[M0.c0=(0,0) M0.c1=(0,0) M1.c2=(0,2) M1.c3=(2,0)]`
+- **C4** (codex): `[C4 / codex] ParseOk=True CoreRef=None IdRef=0 StructRef=0 UnitTx=6 End=[M0.c0=Fifo[] M0.c1=Fifo[] M0.c2=Fifo[17#0,8#0,29#0]]`
+- **C5** (codex): `[C5 / codex] ParseOk=True CoreRef=None IdRef=0 StructRef=0 UnitTx=3 IdDet=[t1:HeadBlocked(p=0,id=31,k=1),t2:HeadBlocked(p=0,id=31,k=1),t3:HeadBlocked(p=0,id=27,k=1)] End=[M0.c0=Lifo[] M0.c1=Fifo[19#0] M0.c2=Fifo[31#1,27#1]]`
+- **C6** (codex): `[C6 / codex] ParseOk=False ParseRefusals=[UnsupportedIdentityCost(m=0,s=0,a=2)]`
+- **C7** (codex): `[C7 / codex] ParseOk=True CoreRef=None IdRef=0 StructRef=0 UnitTx=5 IdDet=[t1:IdentityErased(p=0,id=44,k=0),t2:IdentityErased(p=0,id=56,k=0),t3:IdentityErased(p=0,id=61,k=0)] End=[M0.c0=Fifo[] M0.c1=(1) M0.c2=Fifo[0#0,0#0]]`
+- **C8** (codex): `[C8 / codex] ParseOk=True CoreRef=None IdRef=0 StructRef=0 UnitTx=3 End=[M0.c0=Fifo[92#0] M0.c1=Fifo[] M0.c2=Fifo[73#0,81#0]]`
+- **L1** (claude): `[L1 / claude] ParseOk=True CoreRef=None IdRef=0 StructRef=0 UnitTx=6 End=[M0.c1=(5)]`
+- **L2** (claude): `[L2 / claude] ParseOk=True CoreRef=None IdRef=0 StructRef=0 UnitTx=7 End=[M0.c0=(0,0) M0.c1=(4,0) M0.c2=(0,3)]`
+- **L3** (claude): `[L3 / claude] ParseOk=True CoreRef=None IdRef=0 StructRef=0 UnitTx=5 End=[M0.c0=(0,0) M1.c0=(5)]`
+- **L4** (claude): `[L4 / claude] ParseOk=True CoreRef=None IdRef=0 StructRef=0 UnitTx=5 IdDet=[t2:IdentityErased(p=1,id=4,k=0),t4:IdentityErased(p=1,id=7,k=0)] End=[M0.c0=Fifo[] M0.c1=Fifo[2#0]]`
+- **L5** (claude): `[L5 / claude] ParseOk=True CoreRef=None IdRef=0 StructRef=0 UnitTx=3 IdDet=[t1:HeadBlocked(p=0,id=5,k=1),t2:HeadBlocked(p=0,id=5,k=1),t3:HeadBlocked(p=1,id=6,k=0),t4:HeadBlocked(p=1,id=8,k=0)] End=[M0.c0=Fifo[] M0.c1=Fifo[6#0,8#0] M0.c2=Fifo[5#1]]`
+- **L6** (claude): `[L6 / claude] ParseOk=False ParseRefusals=[DuplicateParcelId(m=0,s=0,a=3), DuplicateParcelId(m=0,s=0,a=3)]`
+- **L7** (claude): `[L7 / claude] ParseOk=True CoreRef=None IdRef=0 StructRef=0 UnitTx=4 IdDet=[t1:IdentityErased(p=0,id=11,k=0),t2:IdentityErased(p=0,id=12,k=0)] End=[M0.c0=Fifo[] M0.c1=(0) M0.c2=Fifo[0#0,0#0]]`
+- **L8** (claude): `[L8 / claude] ParseOk=True CoreRef=None IdRef=0 StructRef=0 UnitTx=8 End=[M0.c1=Lifo[21#0,0#0] M0.c2=Fifo[22#0,0#0,0#0,0#0]]`
+- **A1** (agy): `[A1 / agy] ParseOk=True CoreRef=None IdRef=0 StructRef=0 UnitTx=6 End=[M0.c0=(0) M0.c1=(1) M0.c2=(6)]`
+- **A2** (agy): `[A2 / agy] ParseOk=True CoreRef=None IdRef=0 StructRef=0 UnitTx=10 End=[M0.c0=(0,0,0) M0.c1=(2,0,0) M0.c2=(0,0,0) M0.c3=(0,2,0) M0.c4=(0,0,2)]`
+- **A3** (agy): `[A3 / agy] ParseOk=True CoreRef=None IdRef=0 StructRef=0 UnitTx=5 End=[M0.c0=(0,0) M1.c0=(0,2) M2.c0=(3)]`
+- **A4** (agy): `[A4 / agy] ParseOk=True CoreRef=None IdRef=0 StructRef=0 UnitTx=6 End=[M0.c0=Lifo[] M0.c1=Lifo[] M0.c2=Lifo[10#0,20#0,30#0]]`
+- **A5** (agy): `[A5 / agy] ParseOk=True CoreRef=None IdRef=0 StructRef=0 UnitTx=3 IdDet=[t1:HeadBlocked(p=0,id=11,k=1),t2:HeadBlocked(p=0,id=11,k=1),t3:HeadBlocked(p=1,id=12,k=0),t4:HeadBlocked(p=0,id=13,k=1)] End=[M0.c0=Fifo[] M0.c1=Fifo[12#0] M0.c2=Fifo[11#1,13#1]]`
+- **A6** (agy): `[A6 / agy] ParseOk=True StitchOk=False StitchRefusals=[UnsupportedIdentityCost(m=0,s=0,tk=None)]`
+- **A7** (agy): `[A7 / agy] ParseOk=True CoreRef=None IdRef=0 StructRef=0 UnitTx=2 End=[M0.c0=Lifo[] M0.c1=Fifo[20#0,10#0] M0.c2=Fifo[]]`
+- **A8** (agy): `[A8 / agy] ParseOk=True CoreRef=None IdRef=0 StructRef=0 UnitTx=1 IdDet=[t2:HeadBlocked(p=1,id=0,k=1),t3:HeadBlocked(p=1,id=0,k=1)] End=[M0.c1=Lifo[50#0,0#1] M0.c2=Fifo[]]`
