@@ -290,7 +290,8 @@ public static class VesselHarness
             responseClauseCounts, normStarts, normClauses.Count, protStarts, protClauses.Count,
             normSites, protSites,
             preDormantSpares, bodyExteriors,
-            bodyCount, horizon, scope, readied);
+            bodyCount, horizon, scope, readied,
+            drivenGoal: drivenGoal);
 
         return new VesselHarnessRunResult(
             VesselSliceCompileStatus.Valid, useMode, cls, drivenCert, controlCert,

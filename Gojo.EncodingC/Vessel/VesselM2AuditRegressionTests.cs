@@ -248,4 +248,71 @@ public sealed class VesselM2AuditRegressionTests
         Assert.Equal(VesselAffordance.Supports, rMulti.Classification.Verdict);
         Assert.True(rMulti.DrivenCert!.CallerUntouched);
     }
+
+    [Fact]
+    public void Audit8_ExcessFlowAndPrematureDelivery_ReportExcessFlow_NotUnrelatedBlockingPressure()
+    {
+        // 1. FlowTerm Max overshoot (e.g. burst smoother dumping 2/tick instead of 1/tick -> later empties with ShortAtSource):
+        //    MUST report VesselResistCause.ExcessFlow, NOT ShortAtSource!
+        var burstDriver = VesselM2Fixtures.Parse("T 6\nM\n  C ?\n  C 4 4\n  C 9 0\n  P 1-0 4\n  O c2\n").Machines[0];
+        var tooWideFiller = VesselM2Fixtures.Parse("T 6\nM\n  C 4 0\n  C ?\n  P 0-1 2\n  O c0\n").Machines[0];
+        var into = VesselWords.Bit(VesselWords.After);
+        var paceSlice = new VesselFacetSlice(
+            [
+                new VesselSlicePort(VesselPortKind.Material, VesselPortDir.In),
+                new VesselSlicePort(VesselPortKind.Material, VesselPortDir.Out)
+            ],
+            [burstDriver],
+            [
+                new VesselSliceDriverEndpoint(0, VesselSlotKind.Proxy, 0, DriverPublishes: false),
+                new VesselSliceDriverEndpoint(0, VesselSlotKind.Proxy, 0, DriverPublishes: true)
+            ],
+            new VesselPhysicalGoal(6, [
+                new VesselGoalCase([], [], [
+                    new VesselFlowTerm(0, 2, into, [], [], new VesselTickWindow(2, 2), MinAccepted: 1, MaxAccepted: 1),
+                    new VesselFlowTerm(0, 2, into, [], [], new VesselTickWindow(3, 3), MinAccepted: 1, MaxAccepted: 1)
+                ])
+            ]));
+
+        var rWide = VesselHarness.Evaluate(
+            [tooWideFiller], new VesselNoun(VesselNounRef.Single(0)),
+            paceSlice, new VesselFacetBinding(VesselNounRef.Single(0), [0, 1]),
+            useMode: VesselSliceUse.Abstract);
+        Assert.Equal(VesselAffordance.Resists, rWide.Classification.Verdict);
+        Assert.Equal(VesselResistCause.ExcessFlow, rWide.Classification.Resist);
+
+        // 2. CountClause Max overshoot from premature idle leak (leaky ?K0:0,+ valve draining into receiver before signal):
+        //    MUST report VesselResistCause.ExcessFlow, NOT ShortAtSource!
+        var valveDriver = VesselM2Fixtures.Parse("T 6\nM\n  C 1 0\n  C 9 0\n  L n0 0\n  O L0 c1\n").Machines[0];
+        var leakyValve = VesselM2Fixtures.Parse("T 6\nM\n  C 4 4\n  C ?\n  K ?\n  P 0-1 1 ?K0:0,+\n").Machines[0];
+        var valveSlice = new VesselFacetSlice(
+            [
+                new VesselSlicePort(VesselPortKind.Signal, VesselPortDir.In),
+                new VesselSlicePort(VesselPortKind.Material, VesselPortDir.Out)
+            ],
+            [valveDriver],
+            [
+                new VesselSliceDriverEndpoint(0, VesselSlotKind.Socket, 0, DriverPublishes: true),
+                new VesselSliceDriverEndpoint(0, VesselSlotKind.Proxy, 1, DriverPublishes: true)
+            ],
+            new VesselPhysicalGoal(6, [
+                new VesselGoalCase([new VesselTimedEdit(0, 4, "fill 0 1")], [], [
+                    new VesselCountClause(new VesselLaneRef(0, new VesselRef(VesselRefKind.Cell, 1)), new VesselTickWindow(1, 4), Max: 0)
+                ])
+            ]));
+
+        var rLeaky = VesselHarness.Evaluate(
+            [leakyValve], new VesselNoun(VesselNounRef.Single(0)),
+            valveSlice, new VesselFacetBinding(VesselNounRef.Single(0), [0, 1]));
+        Assert.Equal(VesselAffordance.Resists, rLeaky.Classification.Verdict);
+        Assert.Equal(VesselResistCause.ExcessFlow, rLeaky.Classification.Resist);
+
+        // 3. Contrast: blocked sender (flimsy cap-1 box under load 2 -> driver.c1 stays > 0 because destination is full)
+        //    MUST still report BlockedByRoom / RoomShort, NOT ExcessFlow!
+        var rFlimsy = VesselHarness.Evaluate(
+            [VesselM2Fixtures.BuildFlimsyBody()], new VesselNoun(VesselNounRef.Single(0)),
+            VesselM2Fixtures.BuildLoadSupportSlice(), new VesselFacetBinding(VesselNounRef.Single(0), [0]));
+        Assert.Equal(VesselAffordance.Resists, rFlimsy.Classification.Verdict);
+        Assert.True(rFlimsy.Classification.Resist is VesselResistCause.BlockedByRoom or VesselResistCause.RoomShort);
+    }
 }

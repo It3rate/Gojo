@@ -27,6 +27,7 @@ public enum VesselResistCause
     ShortAtSource,
     GateClosed,
     DeadlineMissed,
+    ExcessFlow,
     PortMismatch,
     Other
 }

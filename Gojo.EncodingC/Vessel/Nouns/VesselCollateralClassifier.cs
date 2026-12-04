@@ -35,7 +35,8 @@ public static class VesselCollateralClassifier
         VesselWitnessScope scope,
         bool readied,
         VesselPathCertificate? recoveryCert = null,
-        IReadOnlySet<(int Machine, int Cell)>? recoveryExteriorCells = null)
+        IReadOnlySet<(int Machine, int Cell)>? recoveryExteriorCells = null,
+        VesselPhysicalGoal? drivenGoal = null)
     {
         if (drivenCert.MeterExhausted || controlCert.MeterExhausted || (recoveryCert?.MeterExhausted ?? false))
         {
@@ -86,8 +87,17 @@ public static class VesselCollateralClassifier
                     responseMet = false;
                     if (firstFailClause < 0)
                         firstFailClause = ki;
-                    if (resistCause is null && term.ExpectationEvidence?.Cause == VesselExpectationCause.DeadlineMissed)
-                        resistCause = VesselResistCause.DeadlineMissed;
+                    if (resistCause is null)
+                    {
+                        if (term.ExpectationEvidence?.Cause == VesselExpectationCause.DeadlineMissed)
+                        {
+                            resistCause = VesselResistCause.DeadlineMissed;
+                        }
+                        else if (IsExcessFlowViolation(drivenGoal, ci, ki, term, drivenPressure))
+                        {
+                            resistCause = VesselResistCause.ExcessFlow;
+                        }
+                    }
                 }
             }
 
@@ -288,6 +298,49 @@ public static class VesselCollateralClassifier
     private static bool IsUnresolvedTerm(VesselGoalTermDiff? term) =>
         term is null || term.Status is VesselTermStatus.Open or VesselTermStatus.AbsentRole
             or VesselTermStatus.Refused or VesselTermStatus.Unobserved;
+
+    private static bool IsExcessFlowViolation(
+        VesselPhysicalGoal? drivenGoal,
+        int caseIndex,
+        int clauseIndex,
+        VesselGoalTermDiff term,
+        VesselPressureTrace? pressure)
+    {
+        if (drivenGoal is null || term.GapDirection != VesselWords.Bit(VesselWords.Before))
+            return false;
+        if (caseIndex < 0 || caseIndex >= drivenGoal.Cases.Count)
+            return false;
+        var clauses = drivenGoal.Cases[caseIndex].Clauses;
+        if (clauseIndex < 0 || clauseIndex >= clauses.Count)
+            return false;
+
+        switch (clauses[clauseIndex])
+        {
+            case VesselFlowTerm:
+                // A FlowTerm with GapDirection == Before strictly means total accepted transfers exceeded MaxAccepted.
+                return true;
+
+            case VesselCountClause cc when cc.Lane.Ref.Kind == VesselRefKind.Cell && pressure is not null:
+            {
+                // For a CountClause exceeding Max, distinguish genuine excess inflow into a receiver
+                // from a sender that could not drain because downstream was blocked (e.g. BlockedByRoom)!
+                var failTick = term.FirstFailTick ?? cc.Window.Last;
+                var receivedInflow = pressure.Transfers.Any(tr =>
+                    tr.Tick <= failTick
+                    && tr.DstOwnerMachine == cc.Lane.Machine
+                    && tr.DstOwnerCell == cc.Lane.Ref.Index);
+                var hadBlockedOutflow = pressure.Events.Any(ev =>
+                    ev.Tick <= failTick
+                    && ev.Kind is VesselPressureKind.BlockedByRoom or VesselPressureKind.RoomShort
+                        or VesselPressureKind.RoomContested or VesselPressureKind.GateClosed
+                    && ev.Machine == cc.Lane.Machine);
+                return receivedInflow && !hadBlockedOutflow;
+            }
+
+            default:
+                return false;
+        }
+    }
 
     public static VesselResistCause ExtractResistCause(VesselPressureTrace? pressure)
     {
