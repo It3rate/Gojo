@@ -64,6 +64,27 @@ expectation = ordinary passive VESSEL-3 observer attached via Observe + causal u
   - `VesselRefine.Check` evaluates behavioral subtyping over declared probe
     suites (`Refines | Violated | Unresolved`), reporting exact first violating
     probe/tick and keeping `MissingProbe` and `RefusedProbe` distinct.
+- **Scoped directed diffs & structured pressure reads (`VesselDiff`, `VesselPressure` — Milestone 1):**
+  - `VesselDiff.Between` / `Within` / `Lane` classify two recorded samples into
+    `Changed | Unchanged | Unobserved` with per-side `VesselReadGap`
+    (`AbsentRole`, `OpenSlot`, `Unknown`, `EmptySupport`, `Refused`,
+    `RanWithWorldRefusal`, `OutOfHorizon`, `KindMismatch`), word-refinement tags
+    (`Narrowed`, `Widened`, `Overlapping`), both sides' projections and
+    `WorldRevision`/`Revision`/`Tick`, and reversible-pipe `Crossings`
+    (independent of tick direction). `Covers` / `CoversBefore` / `CoversAfter`
+    report `NotSelected` for unselected lanes; `UnselectedSites` provides a
+    derived audit enumeration.
+  - `VesselPressureRead.Record` captures pre-tick room, pre-`Gather` gate
+    evidence (including same-tick spare recruitment), `BlockedByRoom` vs.
+    `RoomShort` vs. `RoomContested`, `ShortAtSource` vs. `SourceContested`,
+    structural skips (`UnboundFormalProxy`, `SkippedContested`, `SkippedDangling`,
+    `UnboundFormalSocket`), `t = 0..T` `JoinContradiction`, and owner-resolved
+    `VesselAcceptedTransfer` crossings—strictly via `internal` world tables with
+    zero refusal-string parsing and zero edits to the 16 Layer-1/Stage 0–2 files.
+  - **Replay scope:** M1 planning (`Gojo.EncodingC/Vessel/Plan/`) stays outside
+    Core (Axiom 1) and certifies deterministic replay-from-root schedules
+    (`@0` Repair / `@t >= 1` Live), never claiming arbitrary mid-run rotor-state
+    continuation.
 
 ## Uncertainty, failure states, and limits
 
