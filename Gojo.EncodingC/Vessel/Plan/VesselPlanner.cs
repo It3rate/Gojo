@@ -11,7 +11,8 @@ public sealed record VesselPlanBudget(
     int MaxExecutedTicks = 2048,
     int MaxBindingsPerAnchor = 16,
     int MaxResults = 8,
-    IReadOnlySet<int>? AllowedActors = null)
+    IReadOnlySet<int>? AllowedActors = null,
+    int? MaxRecordings = null)
 {
     public const int AbsoluteMaxSteps = 8;
     public const int AbsoluteMaxEditCost = 16;
@@ -20,6 +21,7 @@ public sealed record VesselPlanBudget(
     public const int AbsoluteMaxExecutedTicks = 8192;
     public const int AbsoluteMaxBindingsPerAnchor = 64;
     public const int AbsoluteMaxResults = 32;
+    public const int AbsoluteMaxRecordings = 16384;
 
     public string? Problem()
     {
@@ -30,6 +32,7 @@ public sealed record VesselPlanBudget(
         if (MaxExecutedTicks < 1 || MaxExecutedTicks > AbsoluteMaxExecutedTicks) return $"MaxExecutedTicks {MaxExecutedTicks} outside [1, {AbsoluteMaxExecutedTicks}]";
         if (MaxBindingsPerAnchor < 1 || MaxBindingsPerAnchor > AbsoluteMaxBindingsPerAnchor) return $"MaxBindingsPerAnchor {MaxBindingsPerAnchor} outside [1, {AbsoluteMaxBindingsPerAnchor}]";
         if (MaxResults < 1 || MaxResults > AbsoluteMaxResults) return $"MaxResults {MaxResults} outside [1, {AbsoluteMaxResults}]";
+        if (MaxRecordings is int mr && (mr < 1 || mr > AbsoluteMaxRecordings)) return $"MaxRecordings {mr} outside [1, {AbsoluteMaxRecordings}]";
         return null;
     }
 
@@ -74,6 +77,12 @@ public sealed record VesselPlanNode(
     int MetCount,
     int UnmetCount);
 
+/// <summary>Read-only observer invoked after every <see cref="VesselCertify.Path"/> fork during planning (M2 lazy write-back seam).</summary>
+public interface IVesselCertificateObserver
+{
+    void Observed(VesselPathCertificate cert, VesselSkeletonBinding? lastBinding);
+}
+
 /// <summary>Result of bounded state-to-goal or repair planning.
 /// Retains <paramref name="MinimalClass"/> on certification, <paramref name="MinimalityUnproved"/>
 /// when budget truncated search before exhausting the winning layer, and <paramref name="BestPartial"/>
@@ -87,12 +96,53 @@ public sealed record VesselPlanResult(
     IReadOnlyList<VesselPlanNode> Trace,
     int ForksUsed,
     int TicksExecuted,
-    VesselPlanBudget Budget);
+    VesselPlanBudget Budget,
+    int RecordingsUsed = 0);
 
 /// <summary>External, bounded, cost-layered subgoal planner (Axiom 1: proposes outside Core,
 /// certifies every fork through <see cref="VesselCertify.Path"/>).</summary>
 public static class VesselPlanner
 {
+    private sealed class PlanReplayMeter(int? maxRecordings, IVesselReplayMeter? inner = null) : IVesselReplayMeter
+    {
+        private int _localReserved;
+        private int _localTicks;
+        private bool _localExhausted;
+
+        public int RecordingsReserved => inner is not null ? inner.RecordingsReserved : _localReserved;
+        public int TicksReserved => inner is not null ? inner.TicksReserved : _localTicks;
+        public bool Exhausted => _localExhausted || (inner?.Exhausted ?? false);
+
+        public bool TryReserve(int recordings, int ticks)
+        {
+            if (recordings < 0 || ticks < 0)
+            {
+                _localExhausted = true;
+                return false;
+            }
+            var addRec = (long)_localReserved + recordings;
+            var addTicks = (long)_localTicks + (long)recordings * (ticks > 0 ? ticks : 1);
+            if (addRec > int.MaxValue || addTicks > int.MaxValue)
+            {
+                _localExhausted = true;
+                return false;
+            }
+            if (maxRecordings is int cap && addRec > cap)
+            {
+                _localExhausted = true;
+                return false;
+            }
+            if (inner is not null && !inner.TryReserve(recordings, ticks))
+            {
+                _localExhausted = true;
+                return false;
+            }
+            _localReserved = (int)addRec;
+            _localTicks = (int)addTicks;
+            return true;
+        }
+    }
+
     private sealed class SharedCounters
     {
         public int ForksUsed;
@@ -147,20 +197,45 @@ public static class VesselPlanner
         VesselRegime regime,
         VesselPlanBudget? budget = null,
         IVesselBindingSource? bindingSource = null,
-        VesselAssembly? assembly = null)
+        VesselAssembly? assembly = null,
+        IVesselCertificateObserver? observer = null,
+        IVesselReplayMeter? meter = null)
     {
         var b = budget ?? (regime == VesselRegime.Live ? VesselPlanBudget.DefaultLive() : VesselPlanBudget.DefaultRepair());
         if (b.Problem() is not null)
         {
             return new VesselPlanResult(
                 VesselPlanOutcome.Refused, VesselPlanCause.InvalidBudget,
-                [], false, null, [], 0, 0, b);
+                [], false, null, [], 0, 0, b, 0);
         }
 
-        var source = bindingSource ?? new VesselStaticBindingSource();
-        var counters = new SharedCounters();
-        var ancestors = new HashSet<VesselSubgoalKey>();
-        return PlanCore(machines, goal, regime, b, source, assembly, counters, ancestors, subDepth: 0, parentNodeId: null);
+        // Enforce BOTH budget.MaxRecordings AND any caller-supplied meter at every reservation!
+        IVesselReplayMeter activeMeter = (meter, b.MaxRecordings) switch
+        {
+            (null, _) => new PlanReplayMeter(b.MaxRecordings),
+            (not null, null) => meter,
+            (not null, int cap) => new PlanReplayMeter(cap, meter)
+        };
+        var source = bindingSource ?? new VesselStaticBindingSource(activeMeter);
+        IVesselReplayMeter? savedStaticMeter = null;
+        var swappedStaticMeter = false;
+        if (bindingSource is VesselStaticBindingSource staticSrc)
+        {
+            savedStaticMeter = staticSrc.Meter;
+            staticSrc.Meter = activeMeter;
+            swappedStaticMeter = true;
+        }
+        try
+        {
+            var counters = new SharedCounters();
+            var ancestors = new HashSet<VesselSubgoalKey>();
+            return PlanCore(machines, goal, regime, b, source, assembly, counters, ancestors, subDepth: 0, parentNodeId: null, observer, activeMeter);
+        }
+        finally
+        {
+            if (swappedStaticMeter && bindingSource is VesselStaticBindingSource staticSrcRestore)
+                staticSrcRestore.Meter = savedStaticMeter;
+        }
     }
 
     private static VesselPlanResult PlanCore(
@@ -173,17 +248,28 @@ public static class VesselPlanner
         SharedCounters counters,
         HashSet<VesselSubgoalKey> ancestors,
         int subDepth,
-        int? parentNodeId)
+        int? parentNodeId,
+        IVesselCertificateObserver? observer,
+        IVesselReplayMeter meter)
     {
         // Charge and certify baseline (empty path)
         if (!counters.TryCharge(budget, goal.Cases.Count, goal.Ticks))
         {
             return new VesselPlanResult(
                 VesselPlanOutcome.Unresolved, VesselPlanCause.BudgetExhausted,
-                [], true, null, counters.Trace, counters.ForksUsed, counters.TicksExecuted, budget);
+                [], true, null, counters.Trace, counters.ForksUsed, counters.TicksExecuted, budget, meter.RecordingsReserved);
         }
 
-        var c0 = VesselCertify.Path(machines, VesselPath.Empty, goal, assembly);
+        var c0 = VesselCertify.Path(machines, VesselPath.Empty, goal, assembly, meter);
+        observer?.Observed(c0, null);
+        if (c0.MeterExhausted || meter.Exhausted)
+        {
+            counters.BudgetHit = true;
+            return new VesselPlanResult(
+                VesselPlanOutcome.Unresolved, VesselPlanCause.BudgetExhausted,
+                [], true, null, counters.Trace, counters.ForksUsed, counters.TicksExecuted, budget, meter.RecordingsReserved);
+        }
+
         var rootId = counters.NextNodeId++;
         var rootBlocking = FirstBlockingPressure(c0);
 
@@ -192,7 +278,7 @@ public static class VesselPlanner
             counters.Trace.Add(new VesselPlanNode(rootId, parentNodeId, VesselPath.Empty, c0.Verdict, null, null, VesselPlanCause.AlreadyReached, c0.Goal.MetCount, c0.Goal.UnmetCount));
             return new VesselPlanResult(
                 VesselPlanOutcome.Certified, VesselPlanCause.AlreadyReached,
-                [c0], false, null, counters.Trace, counters.ForksUsed, counters.TicksExecuted, budget);
+                [c0], false, null, counters.Trace, counters.ForksUsed, counters.TicksExecuted, budget, meter.RecordingsReserved);
         }
 
         // Check for malformed goal or unobservable absent roles before expanding search
@@ -201,7 +287,7 @@ public static class VesselPlanner
             counters.Trace.Add(new VesselPlanNode(rootId, parentNodeId, VesselPath.Empty, c0.Verdict, rootBlocking, null, VesselPlanCause.GoalRefused, c0.Goal.MetCount, c0.Goal.UnmetCount));
             return new VesselPlanResult(
                 VesselPlanOutcome.Refused, VesselPlanCause.GoalRefused,
-                [], false, null, counters.Trace, counters.ForksUsed, counters.TicksExecuted, budget);
+                [], false, null, counters.Trace, counters.ForksUsed, counters.TicksExecuted, budget, meter.RecordingsReserved);
         }
 
         var allAbsent = c0.Goal.Terms.Count > 0 && c0.Goal.Terms.All(t => t.Status == VesselTermStatus.AbsentRole);
@@ -210,7 +296,7 @@ public static class VesselPlanner
             counters.Trace.Add(new VesselPlanNode(rootId, parentNodeId, VesselPath.Empty, c0.Verdict, rootBlocking, null, VesselPlanCause.GoalUnobservable, c0.Goal.MetCount, c0.Goal.UnmetCount));
             return new VesselPlanResult(
                 VesselPlanOutcome.Unresolved, VesselPlanCause.GoalUnobservable,
-                [], false, null, counters.Trace, counters.ForksUsed, counters.TicksExecuted, budget);
+                [], false, null, counters.Trace, counters.ForksUsed, counters.TicksExecuted, budget, meter.RecordingsReserved);
         }
 
         // Contested taker at baseline: report OutsideActorScope when either competing machine is outside allowed actors
@@ -224,7 +310,7 @@ public static class VesselPlanner
             counters.Trace.Add(new VesselPlanNode(rootId, parentNodeId, VesselPath.Empty, c0.Verdict, contested, null, cause, c0.Goal.MetCount, c0.Goal.UnmetCount));
             return new VesselPlanResult(
                 VesselPlanOutcome.Unresolved, cause,
-                [], false, null, counters.Trace, counters.ForksUsed, counters.TicksExecuted, budget);
+                [], false, null, counters.Trace, counters.ForksUsed, counters.TicksExecuted, budget, meter.RecordingsReserved);
         }
 
         counters.Trace.Add(new VesselPlanNode(rootId, parentNodeId, VesselPath.Empty, c0.Verdict, rootBlocking, null, VesselPlanCause.None, c0.Goal.MetCount, c0.Goal.UnmetCount));
@@ -247,7 +333,7 @@ public static class VesselPlanner
         var anyDepthBlocked = false;
         var subDepthReached = false;
 
-        void ConsiderCandidate(int fromNodeId, VesselPath nextPath, VesselSubgoalKey? viaSubgoal)
+        void ConsiderCandidate(int fromNodeId, VesselPath nextPath, VesselSubgoalKey? viaSubgoal, VesselSkeletonBinding? lastBinding)
         {
             if (nextPath.EditCount > budget.MaxEditCost)
             {
@@ -275,10 +361,18 @@ public static class VesselPlanner
                 return;
             }
 
-            var cert = VesselCertify.Path(machines, nextPath, goal, assembly);
+            var cert = VesselCertify.Path(machines, nextPath, goal, assembly, meter);
+            observer?.Observed(cert, lastBinding);
             var nodeId = counters.NextNodeId++;
             var blocking = FirstBlockingPressure(cert);
             counters.Trace.Add(new VesselPlanNode(nodeId, fromNodeId, nextPath, cert.Verdict, blocking, viaSubgoal, VesselPlanCause.None, cert.Goal.MetCount, cert.Goal.UnmetCount));
+
+            if (cert.MeterExhausted || meter.Exhausted)
+            {
+                counters.BudgetHit = true;
+                truncatedByCap = true;
+                return;
+            }
 
             if (cert.Verdict == VesselGoalVerdict.Reached)
             {
@@ -380,7 +474,7 @@ public static class VesselPlanner
 
                         var childAncestors = new HashSet<VesselSubgoalKey>(ancestors) { subSpec.Key };
                         // Plan subgoal on postZero so parent @0 topology changes are visible to the child!
-                        var subRes = PlanCore(postZero, subSpec.Goal, regime, budget, source, assembly: null, counters, childAncestors, subDepth + 1, entry.NodeId);
+                        var subRes = PlanCore(postZero, subSpec.Goal, regime, budget, source, assembly: null, counters, childAncestors, subDepth + 1, entry.NodeId, observer, meter);
                         if (subRes.MinimalityUnproved)
                             truncatedByCap = true;
                         if (subRes.Outcome == VesselPlanOutcome.Certified)
@@ -388,7 +482,7 @@ public static class VesselPlanner
                             foreach (var subCert in subRes.MinimalClass)
                             {
                                 var merged = MergePaths(entry.Path, subCert.Path);
-                                ConsiderCandidate(entry.NodeId, merged, subSpec.Key);
+                                ConsiderCandidate(entry.NodeId, merged, subSpec.Key, lastBinding: null);
                             }
                         }
                     }
@@ -398,14 +492,21 @@ public static class VesselPlanner
                 var anchors = VesselStaticBindingSource.ExtractAnchors(postZero, entry.Cert, goal);
                 foreach (var anchor in anchors)
                 {
-                    if (counters.BudgetHit)
+                    if (counters.BudgetHit || meter.Exhausted)
                     {
+                        counters.BudgetHit = true;
                         truncatedByCap = true;
                         break;
                     }
                     var emittedForAnchor = 0;
                     foreach (var binding in source.Candidates(anchor, postZero, entry.Cert, goal, regime, budget.AllowedActors))
                     {
+                        if (meter.Exhausted)
+                        {
+                            counters.BudgetHit = true;
+                            truncatedByCap = true;
+                            break;
+                        }
                         if (!IsBindingAllowed(binding, regime, budget))
                             continue;
                         if (emittedForAnchor >= budget.MaxBindingsPerAnchor)
@@ -415,12 +516,19 @@ public static class VesselPlanner
                         }
                         emittedForAnchor++;
                         var nextPath = AppendBinding(entry.Path, binding);
-                        ConsiderCandidate(entry.NodeId, nextPath, viaSubgoal: null);
-                        if (counters.BudgetHit)
+                        ConsiderCandidate(entry.NodeId, nextPath, viaSubgoal: null, lastBinding: binding);
+                        if (counters.BudgetHit || meter.Exhausted)
                         {
+                            counters.BudgetHit = true;
                             truncatedByCap = true;
                             break;
                         }
+                    }
+                    if (meter.Exhausted)
+                    {
+                        counters.BudgetHit = true;
+                        truncatedByCap = true;
+                        break;
                     }
                 }
             }
@@ -434,7 +542,7 @@ public static class VesselPlanner
             return new VesselPlanResult(
                 VesselPlanOutcome.Certified, VesselPlanCause.None,
                 winners, truncatedByCap || counters.BudgetHit, null,
-                counters.Trace, counters.ForksUsed, counters.TicksExecuted, budget);
+                counters.Trace, counters.ForksUsed, counters.TicksExecuted, budget, meter.RecordingsReserved);
         }
 
         VesselPlanCause failCause;
@@ -456,7 +564,7 @@ public static class VesselPlanner
         return new VesselPlanResult(
             VesselPlanOutcome.Unresolved, failCause,
             [], truncatedByCap || counters.BudgetHit, bestPartial,
-            counters.Trace, counters.ForksUsed, counters.TicksExecuted, budget);
+            counters.Trace, counters.ForksUsed, counters.TicksExecuted, budget, meter.RecordingsReserved);
     }
 
     private static List<VesselMachine>? ApplyZeroSteps(IReadOnlyList<VesselMachine> machines, VesselPath path)

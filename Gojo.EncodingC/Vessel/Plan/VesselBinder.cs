@@ -10,6 +10,11 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
 {
     public const int MaxSocketHops = 3;
 
+    /// <summary>Optional pre-recording meter (M2.0 B1 fix) charged before sensitivity recordings.</summary>
+    public IVesselReplayMeter? Meter { get; set; }
+
+    public VesselStaticBindingSource(IVesselReplayMeter? meter = null) => Meter = meter;
+
     /// <summary>Extracts prioritized structural anchors from a non-Reached certificate's unmet terms
     /// and blocking pressures.</summary>
     public static IReadOnlyList<VesselAnchor> ExtractAnchors(
@@ -186,8 +191,12 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
                     if (atomKind == 'n')
                     {
                         var (om, oc) = ResolveCellOwner(machines, mi, idx);
-                        var wantsZeroOrLess = (wantMask & VesselWords.Bit(VesselWords.After)) == 0;
-                        if (wantsZeroOrLess || gapDir == VesselWords.Bit(VesselWords.Before))
+                        var atBits = VesselWords.Bit(VesselWords.AtFromBefore) | VesselWords.Bit(VesselWords.AtFromAfter);
+                        var wantsLess = (wantMask & VesselWords.Bit(VesselWords.Before)) != 0
+                            || ((wantMask & atBits) != 0 && (wantMask & VesselWords.Bit(VesselWords.After)) == 0);
+                        var wantsMore = (wantMask & VesselWords.Bit(VesselWords.After)) != 0
+                            || ((wantMask & atBits) != 0 && (wantMask & VesselWords.Bit(VesselWords.Before)) == 0);
+                        if (wantsLess || gapDir == VesselWords.Bit(VesselWords.Before))
                         {
                             // Need cell count to stay low or decrease -> either drain cell OR condition/disable incoming pipe
                             add(new VesselAnchor(VesselAnchorKind.CellOutflow, om, oc, null, failTick, wantMask, [], [], caseIdx));
@@ -204,7 +213,7 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
                                 }
                             }
                         }
-                        else
+                        if (wantsMore || gapDir == VesselWords.Bit(VesselWords.After))
                         {
                             add(new VesselAnchor(VesselAnchorKind.CellInflow, om, oc, null, failTick, wantMask, [], [], caseIdx));
                         }
@@ -298,11 +307,11 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
                 break;
 
             case VesselAnchorKind.PipeDisable:
-                EmitPipeDisable(postZeroMachines, anchor, currentCert, goal, regime, liveTicks, Emit);
+                EmitPipeDisable(postZeroMachines, anchor, currentCert, goal, regime, liveTicks, Emit, Meter);
                 break;
 
             case VesselAnchorKind.PipeCondition:
-                EmitPipeCondition(postZeroMachines, anchor, currentCert, goal, regime, Emit);
+                EmitPipeCondition(postZeroMachines, anchor, currentCert, goal, regime, Emit, Meter);
                 break;
 
             case VesselAnchorKind.CellInflow:
@@ -394,7 +403,8 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
         VesselPhysicalGoal goal,
         VesselRegime regime,
         IReadOnlyList<int> liveTicks,
-        Action<VesselSkeletonBinding?> emit)
+        Action<VesselSkeletonBinding?> emit,
+        IVesselReplayMeter? meter)
     {
         if (anchor.Pipe is not int pk || anchor.Machine < 0 || anchor.Machine >= machines.Count)
             return;
@@ -432,7 +442,7 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
                 }
             }
             // Also try conditioning on sensitivity words in multi-case goals
-            EmitPipeCondition(machines, anchor, cert, goal, regime, emit);
+            EmitPipeCondition(machines, anchor, cert, goal, regime, emit, meter);
         }
     }
 
@@ -442,7 +452,8 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
         VesselPathCertificate cert,
         VesselPhysicalGoal goal,
         VesselRegime regime,
-        Action<VesselSkeletonBinding?> emit)
+        Action<VesselSkeletonBinding?> emit,
+        IVesselReplayMeter? meter)
     {
         if (regime != VesselRegime.Repair || anchor.Pipe is not int pk)
             return;
@@ -479,6 +490,8 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
             return;
 
         var sensProj = new VesselProjection(wordLanes);
+        if (meter is not null && !meter.TryReserve(2, goal.Ticks > 0 ? goal.Ticks : 1))
+            return;
         var posTrace = RecordCaseWithProjection(machines, goal.Cases[positiveCase], sensProj, goal.Ticks);
         var negTrace = RecordCaseWithProjection(machines, goal.Cases[anchor.CaseIndex], sensProj, goal.Ticks);
         if (posTrace.RefusalKind != VesselTraceRefusalKind.None || negTrace.RefusalKind != VesselTraceRefusalKind.None)
@@ -902,7 +915,8 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
                     if (pm.Port[lane].Kind == VesselRefKind.Cell && !pm.Proxy.ContainsKey(pm.Port[lane].Index))
                     {
                         emit(new VesselSkeletonBinding("S3:plug-proxy", VesselEditClass.Actuate,
-                            [new VesselTimedEdit(mi, tick, $"plug c{ci} {peer}.{lane}")]));
+                            [new VesselTimedEdit(mi, tick, $"plug c{ci} {peer}.{lane}")],
+                            Target: new VesselLaneRef(peer, pm.Port[lane])));
                     }
                 }
             }
@@ -922,7 +936,8 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
                     if (pm.Port[lane].Kind != VesselRefKind.Cell)
                     {
                         emit(new VesselSkeletonBinding("S3:plug-socket", VesselEditClass.Actuate,
-                            [new VesselTimedEdit(mi, tick, $"plug K{j} {peer}.{lane}")]));
+                            [new VesselTimedEdit(mi, tick, $"plug K{j} {peer}.{lane}")],
+                            Target: new VesselLaneRef(peer, pm.Port[lane])));
                     }
                 }
             }

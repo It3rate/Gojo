@@ -46,12 +46,14 @@ public sealed record VesselAnchor(
     int CaseIndex = 0);
 
 /// <summary>One concrete lowered proposal emitted by a binding source.
-/// <paramref name="Lens"/> is human diagnostic metadata only and is never read by verification or planning logic.</summary>
+/// <paramref name="Lens"/> is human diagnostic metadata only and is never read by verification or planning logic.
+/// <paramref name="Target"/> is an optional machine-readable peer lane targeted by cross-machine bindings (M2).</summary>
 public sealed record VesselSkeletonBinding(
     string Lens,
     VesselEditClass EditClass,
     IReadOnlyList<VesselTimedEdit> Edits,
-    int StepWeight = 1);
+    int StepWeight = 1,
+    VesselLaneRef? Target = null);
 
 /// <summary>M2 seam: supplies bounded candidate bindings for an anchor on a candidate fork.
 /// M1 ships <see cref="VesselStaticBindingSource"/>; M2 will add an affordance/provenance source
@@ -194,7 +196,9 @@ public static class VesselSkeletons
                 return null;
             var edit = retargetPipe is int rp ? $"retarget {rp} {a}-{b}" : $"add {a}-{b} 1";
             edits.Add(new VesselTimedEdit(actorMachine, 0, edit));
-            return new VesselSkeletonBinding("S9:route-reuse-proxy", VesselEditClass.Rewire, edits, StepWeight: 1);
+            return new VesselSkeletonBinding(
+                "S9:route-reuse-proxy", VesselEditClass.Rewire, edits, StepWeight: 1,
+                Target: new VesselLaneRef(ownerMachine, new VesselRef(VesselRefKind.Cell, targetCell)));
         }
 
         // Append-only publication of targetCell on ownerMachine
@@ -219,7 +223,8 @@ public static class VesselSkeletons
 
         return new VesselSkeletonBinding(
             retargetPipe is not null ? "S9+S6:seam-retarget" : "S9+S4:seam-add",
-            VesselEditClass.Rewire, edits, StepWeight: 2);
+            VesselEditClass.Rewire, edits, StepWeight: 2,
+            Target: new VesselLaneRef(ownerMachine, laneRef));
     }
 
     /// <summary>Lowers a TryEdit-safe cross-machine word gate: optional append-only watch -> socket -> (optional ungate) -> gate.</summary>
@@ -275,7 +280,8 @@ public static class VesselSkeletons
 
         return new VesselSkeletonBinding(
             replaceExisting ? "S10+S8+S7:seam-replace-gate" : "S10+S7:seam-add-gate",
-            VesselEditClass.Rewire, edits, StepWeight: replaceExisting ? 3 : 2);
+            VesselEditClass.Rewire, edits, StepWeight: replaceExisting ? 3 : 2,
+            Target: new VesselLaneRef(peerMachine, peerRef));
     }
 
     public static string FormatGateSet(int mask)

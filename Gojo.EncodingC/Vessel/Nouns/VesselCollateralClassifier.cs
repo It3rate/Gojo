@@ -1,0 +1,308 @@
+using Gojo.Encoding.Core.Vessel;
+using Gojo.EncodingC.Vessel.Plan;
+
+namespace Gojo.EncodingC.Vessel.Nouns;
+
+/// <summary>Classification output of a paired driven vs. driver-inert control run across all slice cases.</summary>
+public sealed record VesselSliceClassification(
+    VesselAffordance Verdict,
+    bool ResponseMet,
+    VesselResistCause? Resist,
+    IReadOnlyList<VesselCollateral> Collateral,
+    VesselAffordanceWitness? Witness,
+    bool MeterExhausted,
+    int FirstFailingResponseClause);
+
+/// <summary>Total collateral classifier separating <see cref="VesselAffordance.Supports"/>,
+/// <see cref="VesselAffordance.Resists"/>, <see cref="VesselAffordance.Breaks"/>, and
+/// <see cref="VesselAffordance.Untested"/> (no witness) across EVERY case of a paired no-drive control run.</summary>
+public static class VesselCollateralClassifier
+{
+    public static VesselSliceClassification Classify(
+        VesselPathCertificate drivenCert,
+        VesselPathCertificate controlCert,
+        IReadOnlyList<int> responseClauseCounts,
+        IReadOnlyList<int> normativeClauseStarts,
+        int normativeClauseCount,
+        IReadOnlyList<int> protectedClauseStarts,
+        int protectedClauseCount,
+        IReadOnlyList<VesselLaneRef> normativeClauseSites,
+        IReadOnlyList<VesselLaneRef> protectedClauseSites,
+        IReadOnlySet<(int Machine, int Pipe)> preDormantSpares,
+        IReadOnlySet<(int Machine, int Cell)> bodyExteriors,
+        int bodyMachineCount,
+        int horizon,
+        VesselWitnessScope scope,
+        bool readied,
+        VesselPathCertificate? recoveryCert = null,
+        IReadOnlySet<(int Machine, int Cell)>? recoveryExteriorCells = null)
+    {
+        if (drivenCert.MeterExhausted || controlCert.MeterExhausted || (recoveryCert?.MeterExhausted ?? false))
+        {
+            return new VesselSliceClassification(
+                VesselAffordance.Untested, false, null, [], null, MeterExhausted: true, FirstFailingResponseClause: -1);
+        }
+
+        // World refusals, stitch refusals, or open/absent/unobserved terms stay Untested (NEVER Resists or Supports!).
+        if (drivenCert.Refusal != VesselTraceRefusalKind.None || controlCert.Refusal != VesselTraceRefusalKind.None)
+        {
+            return new VesselSliceClassification(
+                VesselAffordance.Untested, false, null, [], null, MeterExhausted: false, FirstFailingResponseClause: -1);
+        }
+        if (recoveryCert is not null && recoveryCert.Refusal != VesselTraceRefusalKind.None)
+        {
+            return new VesselSliceClassification(
+                VesselAffordance.Untested, false, null, [], null, MeterExhausted: false, FirstFailingResponseClause: -1);
+        }
+
+        var caseCount = responseClauseCounts.Count;
+        var responseMet = true;
+        var anyUnresolved = false;
+        var firstFailClause = -1;
+        VesselResistCause? resistCause = null;
+        var collateral = new List<VesselCollateral>();
+
+        for (var ci = 0; ci < caseCount; ci++)
+        {
+            var respCount = responseClauseCounts[ci];
+            var normStart = normativeClauseStarts[ci];
+            var protStart = protectedClauseStarts[ci];
+
+            var drivenPressure = ci < drivenCert.Pressures.Count ? drivenCert.Pressures[ci] : null;
+            var controlPressure = ci < controlCert.Pressures.Count ? controlCert.Pressures[ci] : null;
+
+            // 1. Evaluate every response clause on case ci
+            for (var ki = 0; ki < respCount; ki++)
+            {
+                var term = drivenCert.Goal.Terms.FirstOrDefault(t => t.CaseIndex == ci && t.ClauseIndex == ki);
+                if (term is null || term.Status is VesselTermStatus.Open or VesselTermStatus.AbsentRole
+                    or VesselTermStatus.Refused or VesselTermStatus.Unobserved)
+                {
+                    anyUnresolved = true;
+                    break;
+                }
+                if (term.Status == VesselTermStatus.Unmet)
+                {
+                    responseMet = false;
+                    if (firstFailClause < 0)
+                        firstFailClause = ki;
+                    if (resistCause is null && term.ExpectationEvidence?.Cause == VesselExpectationCause.DeadlineMissed)
+                        resistCause = VesselResistCause.DeadlineMissed;
+                }
+            }
+
+            if (anyUnresolved)
+                break;
+
+            if (!responseMet && resistCause is null)
+                resistCause = ExtractResistCause(drivenPressure);
+
+            // 2. Normative clauses: any Unresolved protected/normative read prevents Supports;
+            //    Conforming in control + Deviating in driven -> drive-caused NormativeDeviation!
+            for (var i = 0; i < normativeClauseCount; i++)
+            {
+                var idx = normStart + i;
+                var cTerm = controlCert.Goal.Terms.FirstOrDefault(t => t.CaseIndex == ci && t.ClauseIndex == idx);
+                var dTerm = drivenCert.Goal.Terms.FirstOrDefault(t => t.CaseIndex == ci && t.ClauseIndex == idx);
+                if (IsUnresolvedTerm(cTerm) || IsUnresolvedTerm(dTerm))
+                {
+                    anyUnresolved = true;
+                    break;
+                }
+                if (cTerm!.Status == VesselTermStatus.Met && dTerm!.Status == VesselTermStatus.Unmet)
+                {
+                    var site = i < normativeClauseSites.Count
+                        ? normativeClauseSites[i]
+                        : new VesselLaneRef(0, new VesselRef(VesselRefKind.Cell, 0));
+                    collateral.Add(new VesselCollateral(
+                        VesselBreakKind.NormativeDeviation,
+                        site.Machine,
+                        site.Ref,
+                        dTerm.FirstFailTick ?? dTerm.ExpectationEvidence?.FirstDeviationTick ?? 0));
+                }
+            }
+
+            if (anyUnresolved)
+                break;
+
+            // 3. Caller-protected clauses: any Unresolved prevents Supports;
+            //    Met in control + Unmet in driven -> drive-caused ProtectedDeviation!
+            for (var i = 0; i < protectedClauseCount; i++)
+            {
+                var idx = protStart + i;
+                var cTerm = controlCert.Goal.Terms.FirstOrDefault(t => t.CaseIndex == ci && t.ClauseIndex == idx);
+                var dTerm = drivenCert.Goal.Terms.FirstOrDefault(t => t.CaseIndex == ci && t.ClauseIndex == idx);
+                if (IsUnresolvedTerm(cTerm) || IsUnresolvedTerm(dTerm))
+                {
+                    anyUnresolved = true;
+                    break;
+                }
+                if (cTerm!.Status == VesselTermStatus.Met && dTerm!.Status == VesselTermStatus.Unmet)
+                {
+                    var site = i < protectedClauseSites.Count
+                        ? protectedClauseSites[i]
+                        : new VesselLaneRef(0, new VesselRef(VesselRefKind.Cell, 0));
+                    collateral.Add(new VesselCollateral(
+                        VesselBreakKind.ProtectedDeviation,
+                        site.Machine,
+                        site.Ref,
+                        dTerm.FirstFailTick ?? dTerm.ExpectationEvidence?.FirstDeviationTick ?? 0));
+                }
+            }
+
+            if (anyUnresolved)
+                break;
+
+            // 4. Rupture: accepted transfer across a body P~ spare that was dormant at t=0, absent in control!
+            if (drivenPressure is not null && preDormantSpares.Count > 0)
+            {
+                var controlSpareTransfers = new HashSet<(int Machine, int Pipe)>();
+                if (controlPressure is not null)
+                {
+                    foreach (var tr in controlPressure.Transfers)
+                    {
+                        if (preDormantSpares.Contains((tr.PipeMachine, tr.Pipe)))
+                            controlSpareTransfers.Add((tr.PipeMachine, tr.Pipe));
+                    }
+                }
+
+                var reportedSpares = new HashSet<(int Machine, int Pipe)>();
+                foreach (var tr in drivenPressure.Transfers)
+                {
+                    var key = (tr.PipeMachine, tr.Pipe);
+                    if (preDormantSpares.Contains(key) && !controlSpareTransfers.Contains(key) && reportedSpares.Add(key))
+                    {
+                        collateral.Add(new VesselCollateral(
+                            VesselBreakKind.Rupture,
+                            tr.SrcOwnerMachine,
+                            new VesselRef(VesselRefKind.Cell, tr.SrcOwnerCell),
+                            tr.Tick,
+                            PipeIndex: tr.Pipe));
+                    }
+                }
+            }
+
+            // 5. Unauthorized exterior loss: accepted transfer from ANY owned body cell into a body-owned exterior cell
+            //    (transfers into driver machines are NOT body-owned exteriors!) strictly exceeding matched control outflow!
+            if (drivenPressure is not null && bodyExteriors.Count > 0)
+            {
+                var ctrlLoss = new Dictionary<(int Machine, int Cell), int>();
+                if (controlPressure is not null)
+                {
+                    foreach (var tr in controlPressure.Transfers)
+                    {
+                        if (tr.SrcOwnerMachine < bodyMachineCount
+                            && tr.DstOwnerMachine < bodyMachineCount
+                            && bodyExteriors.Contains((tr.DstOwnerMachine, tr.DstOwnerCell)))
+                        {
+                            var k = (tr.SrcOwnerMachine, tr.SrcOwnerCell);
+                            ctrlLoss[k] = ctrlLoss.GetValueOrDefault(k) + tr.Amount;
+                        }
+                    }
+                }
+
+                var drvLoss = new Dictionary<(int Machine, int Cell), (int Total, int FirstTick, int Pipe)>();
+                foreach (var tr in drivenPressure.Transfers)
+                {
+                    if (tr.SrcOwnerMachine < bodyMachineCount
+                        && tr.DstOwnerMachine < bodyMachineCount
+                        && bodyExteriors.Contains((tr.DstOwnerMachine, tr.DstOwnerCell)))
+                    {
+                        var k = (tr.SrcOwnerMachine, tr.SrcOwnerCell);
+                        if (drvLoss.TryGetValue(k, out var cur))
+                            drvLoss[k] = (cur.Total + tr.Amount, cur.FirstTick, cur.Pipe);
+                        else
+                            drvLoss[k] = (tr.Amount, tr.Tick, tr.Pipe);
+                    }
+                }
+
+                foreach (var (cellKey, info) in drvLoss)
+                {
+                    if (info.Total > ctrlLoss.GetValueOrDefault(cellKey))
+                    {
+                        collateral.Add(new VesselCollateral(
+                            VesselBreakKind.ExteriorLoss,
+                            cellKey.Machine,
+                            new VesselRef(VesselRefKind.Cell, cellKey.Cell),
+                            info.FirstTick,
+                            PipeIndex: info.Pipe));
+                    }
+                }
+            }
+        }
+
+        if (anyUnresolved)
+        {
+            return new VesselSliceClassification(
+                VesselAffordance.Untested, false, null, [], null, MeterExhausted: false, FirstFailingResponseClause: -1);
+        }
+
+        // 6. Optional recovery/persistence probe: continued exterior loss AFTER drive removal + refill!
+        if (recoveryCert is not null && recoveryCert.Pressures.Count > 0 && recoveryCert.Pressures[0] is { } recPressure)
+        {
+            var extSet = recoveryExteriorCells ?? bodyExteriors;
+            foreach (var tr in recPressure.Transfers)
+            {
+                if (tr.SrcOwnerMachine < bodyMachineCount
+                    && tr.DstOwnerMachine < bodyMachineCount
+                    && extSet.Contains((tr.DstOwnerMachine, tr.DstOwnerCell)))
+                {
+                    collateral.Add(new VesselCollateral(
+                        VesselBreakKind.PersistentDamage,
+                        tr.SrcOwnerMachine,
+                        new VesselRef(VesselRefKind.Cell, tr.SrcOwnerCell),
+                        tr.Tick,
+                        PipeIndex: tr.Pipe));
+                    break;
+                }
+            }
+        }
+
+        var drivenRev = drivenCert.PathWorldRevisions.Count > 0 ? drivenCert.PathWorldRevisions[0] : drivenCert.BaseWorldRevision;
+        var ctrlRev = controlCert.PathWorldRevisions.Count > 0 ? controlCert.PathWorldRevisions[0] : controlCert.BaseWorldRevision;
+
+        VesselAffordance verdict;
+        if (collateral.Count > 0)
+            verdict = VesselAffordance.Breaks;
+        else if (!responseMet)
+            verdict = VesselAffordance.Resists;
+        else
+            verdict = VesselAffordance.Supports;
+
+        var witness = new VesselAffordanceWitness(
+            verdict,
+            scope,
+            readied,
+            responseMet,
+            responseMet ? null : resistCause,
+            collateral,
+            horizon,
+            drivenRev,
+            ctrlRev);
+
+        return new VesselSliceClassification(
+            verdict, responseMet, responseMet ? null : resistCause, collateral, witness,
+            MeterExhausted: false, FirstFailingResponseClause: firstFailClause);
+    }
+
+    private static bool IsUnresolvedTerm(VesselGoalTermDiff? term) =>
+        term is null || term.Status is VesselTermStatus.Open or VesselTermStatus.AbsentRole
+            or VesselTermStatus.Refused or VesselTermStatus.Unobserved;
+
+    public static VesselResistCause ExtractResistCause(VesselPressureTrace? pressure)
+    {
+        if (pressure is null)
+            return VesselResistCause.Other;
+        foreach (var ev in pressure.Events)
+        {
+            switch (ev.Kind)
+            {
+                case VesselPressureKind.BlockedByRoom: return VesselResistCause.BlockedByRoom;
+                case VesselPressureKind.RoomShort: return VesselResistCause.RoomShort;
+                case VesselPressureKind.ShortAtSource: return VesselResistCause.ShortAtSource;
+                case VesselPressureKind.GateClosed: return VesselResistCause.GateClosed;
+            }
+        }
+        return VesselResistCause.Other;
+    }
+}

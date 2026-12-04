@@ -12,6 +12,17 @@ public sealed record VesselPath(
     public int EditCount => Steps.Count;
 }
 
+/// <summary>Pre-recording reservation meter (M2.0 B1 fix). Checked BEFORE every Core recording call
+/// (<c>VesselPressureRead.Record</c>, <c>VesselProject.Record</c>, <c>VesselExpectation.CheckPassivity</c>×2,
+/// and binder sensitivity recordings) so recording limits cannot be overshot.</summary>
+public interface IVesselReplayMeter
+{
+    int RecordingsReserved { get; }
+    int TicksReserved { get; }
+    bool Exhausted { get; }
+    bool TryReserve(int recordings, int ticks);
+}
+
 /// <summary>Scoped certificate issued by <see cref="VesselCertify.Path"/> for exactly one candidate path.
 /// Always reflects deterministic replay from the initial program plus edits (never arbitrary live continuation).</summary>
 public sealed record VesselPathCertificate(
@@ -25,7 +36,9 @@ public sealed record VesselPathCertificate(
     uint BaseWorldRevision,
     IReadOnlyList<uint> PathWorldRevisions,
     bool CallerUntouched,
-    bool IsReplayFromRoot = true);
+    bool IsReplayFromRoot = true,
+    int Recordings = 0,
+    bool MeterExhausted = false);
 
 /// <summary>Single-path certifier (Axiom 1). Never enumerates, ranks, or repairs candidates;
 /// enforces Fiat-edit prohibition and <see cref="VesselAssemble.TryEdit"/> seam guards, and
@@ -59,13 +72,27 @@ public static class VesselCertify
         IReadOnlyList<VesselMachine> machines,
         VesselPath path,
         VesselPhysicalGoal goal,
-        VesselAssembly? assembly = null)
+        VesselAssembly? assembly = null,
+        IVesselReplayMeter? meter = null)
     {
         var safeTicks = goal.Ticks >= 0 ? goal.Ticks : 0;
         var baseRev = VesselProject.WorldRevisionOf(machines, safeTicks, []);
         var beforeText = VesselText.Write(machines, safeTicks);
         var beforeStates = machines.Select(m => m.State).ToArray();
         var beforeAsmText = assembly is not null ? VesselText.Write(assembly.Machines, safeTicks) : null;
+        var recordings = 0;
+        var meterExhausted = false;
+
+        bool TryReserve(int count)
+        {
+            if (meter is not null && !meter.TryReserve(count, safeTicks > 0 ? safeTicks : 1))
+            {
+                meterExhausted = true;
+                return false;
+            }
+            recordings += count;
+            return true;
+        }
 
         bool CheckUntouched()
         {
@@ -97,7 +124,8 @@ public static class VesselCertify
             var diff = new VesselGoalDiff(VesselGoalVerdict.Unresolved, terms, [], 0, 0, terms.Count);
             return new VesselPathCertificate(
                 VesselGoalVerdict.Unresolved, path, diff, [], [],
-                refusedStep, refusal, baseRev, [], CheckUntouched(), IsReplayFromRoot: true);
+                refusedStep, refusal, baseRev, [], CheckUntouched(), IsReplayFromRoot: true,
+                Recordings: recordings, MeterExhausted: meterExhausted);
         }
 
         if (goal.Ticks < 0 || goal.Ticks > MaxGoalTicks || goal.Cases.Count == 0)
@@ -291,6 +319,15 @@ public static class VesselCertify
             }
 
             var caseProj = new VesselProjection(projLanes, goal.Focus?.Passages);
+            if (!TryReserve(2))
+            {
+                pressures.Add(null);
+                caseTraces.Add(null);
+                caseRevs.Add(0);
+                for (var ki = 0; ki < gc.Clauses.Count; ki++)
+                    allTerms.Add(new VesselGoalTermDiff(ci, ki, VesselTermStatus.Unobserved, VesselWords.AllMask, null, null, null, null, null));
+                break;
+            }
             var pressure = VesselPressureRead.Record(caseMachines, goal.Ticks, caseEdits);
             var trace = VesselProject.Record(caseMachines, caseProj, goal.Ticks, caseEdits);
 
@@ -301,6 +338,12 @@ public static class VesselCertify
             // Check explicit Focus validity (a nonexistent Focus lane must not silently certify Reached!)
             if (goal.Focus is not null && trace.RefusalKind != VesselTraceRefusalKind.None)
             {
+                if (!TryReserve(1))
+                {
+                    for (var ki = 0; ki < gc.Clauses.Count; ki++)
+                        allTerms.Add(new VesselGoalTermDiff(ci, ki, VesselTermStatus.Unobserved, VesselWords.AllMask, null, null, null, null, null));
+                    break;
+                }
                 var focusTrace = VesselProject.Record(caseMachines, goal.Focus, goal.Ticks, caseEdits);
                 if (focusTrace.RefusalKind != VesselTraceRefusalKind.None)
                 {
@@ -365,12 +408,29 @@ public static class VesselCertify
 
             for (var ki = 0; ki < gc.Clauses.Count; ki++)
             {
+                if (meterExhausted)
+                {
+                    allTerms.Add(new VesselGoalTermDiff(ci, ki, VesselTermStatus.Unobserved, VesselWords.AllMask, null, null, null, null, null));
+                    continue;
+                }
                 var clause = gc.Clauses[ki];
                 var term = EvaluateClause(
                     ci, ki, clause, caseMachines, caseEdits, goal.Ticks,
-                    trace, pressure, laneIndex, caseAsmForPassivity, timedPathTagged);
+                    trace, pressure, laneIndex, caseAsmForPassivity, timedPathTagged, TryReserve);
                 allTerms.Add(term);
             }
+            if (meterExhausted)
+                break;
+        }
+
+        // Fill remaining untouched cases as Unobserved if meter stopped mid-goal
+        for (var remCi = pressures.Count; remCi < goal.Cases.Count; remCi++)
+        {
+            pressures.Add(null);
+            caseTraces.Add(null);
+            caseRevs.Add(0);
+            for (var ki = 0; ki < goal.Cases[remCi].Clauses.Count; ki++)
+                allTerms.Add(new VesselGoalTermDiff(remCi, ki, VesselTermStatus.Unobserved, VesselWords.AllMask, null, null, null, null, null));
         }
 
         var met = 0;
@@ -384,7 +444,7 @@ public static class VesselCertify
         }
 
         VesselGoalVerdict verdict;
-        if (anyHardRefusal)
+        if (meterExhausted || anyHardRefusal)
             verdict = VesselGoalVerdict.Unresolved;
         else if (unmet > 0)
             verdict = VesselGoalVerdict.NotReached;
@@ -396,7 +456,8 @@ public static class VesselCertify
         var goalDiff = new VesselGoalDiff(verdict, allTerms, caseRevs, met, unmet, unresolved);
         return new VesselPathCertificate(
             verdict, path, goalDiff, pressures, caseTraces,
-            firstRefusedStep, topRefusal, baseRev, caseRevs, CheckUntouched(), IsReplayFromRoot: true);
+            firstRefusedStep, topRefusal, baseRev, caseRevs, CheckUntouched(), IsReplayFromRoot: true,
+            Recordings: recordings, MeterExhausted: meterExhausted);
     }
 
     private static HashSet<(int Machine, int Pipe)> CollectProbeCutPipes(IReadOnlyList<VesselTimedEdit> probe)
@@ -432,21 +493,24 @@ public static class VesselCertify
         VesselPressureTrace pressure,
         Dictionary<VesselLaneRef, int> laneIndex,
         VesselAssembly caseAssembly,
-        IReadOnlyList<TaggedEdit> timedPathSteps)
+        IReadOnlyList<TaggedEdit> timedPathSteps,
+        Func<int, bool> tryReserve)
     {
         switch (clause)
         {
             case VesselCountClause cc:
-                return EvaluateCount(caseIdx, clauseIdx, cc, caseMachines, caseEdits, ticks, sharedTrace, laneIndex);
+                return EvaluateCount(caseIdx, clauseIdx, cc, caseMachines, caseEdits, ticks, sharedTrace, laneIndex, tryReserve);
 
             case VesselWordClause wc:
-                return EvaluateWord(caseIdx, clauseIdx, wc, caseMachines, caseEdits, ticks, sharedTrace, laneIndex);
+                return EvaluateWord(caseIdx, clauseIdx, wc, caseMachines, caseEdits, ticks, sharedTrace, laneIndex, tryReserve);
 
             case VesselFlowTerm ft:
                 return EvaluateFlow(caseIdx, clauseIdx, ft, caseMachines, ticks, pressure);
 
             case VesselPhaseGoalClause pc:
             {
+                if (!tryReserve(1))
+                    return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Unobserved, VesselWords.AllMask, null, null, null, null, null);
                 var pt = VesselProject.Record(caseMachines, pc.Projection, ticks, caseEdits);
                 if (pt.RefusalKind != VesselTraceRefusalKind.None)
                 {
@@ -476,6 +540,8 @@ public static class VesselCertify
 
             case VesselExpectationGoalClause ec:
             {
+                if (!tryReserve(1))
+                    return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Unobserved, VesselWords.AllMask, null, null, null, null, null);
                 var et = VesselProject.Record(caseMachines, ec.Projection, ticks, caseEdits);
                 if (et.RefusalKind != VesselTraceRefusalKind.None)
                 {
@@ -514,6 +580,8 @@ public static class VesselCertify
                         caseIdx, clauseIdx, VesselTermStatus.Unobserved,
                         VesselWords.AllMask, timedPathSteps[0].Edit.AtTick, null, null, null, null);
                 }
+                if (!tryReserve(2))
+                    return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Unobserved, VesselWords.AllMask, null, null, null, null, null);
                 var ev = VesselExpectation.CheckPassivity(caseAssembly, pass.ObserverPartPath, ticks);
                 var status = ev.Verdict switch
                 {
@@ -542,7 +610,8 @@ public static class VesselCertify
         IReadOnlyList<VesselTimedEdit> caseEdits,
         int ticks,
         VesselProjectedTrace sharedTrace,
-        Dictionary<VesselLaneRef, int> laneIndex)
+        Dictionary<VesselLaneRef, int> laneIndex,
+        Func<int, bool> tryReserve)
     {
         if (cc.Window.First < 0 || cc.Window.Last < cc.Window.First || cc.Window.Last > ticks)
             return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Refused, VesselWords.AllMask, null, null, null, null, null);
@@ -557,6 +626,8 @@ public static class VesselCertify
         }
         else
         {
+            if (!tryReserve(1))
+                return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Unobserved, VesselWords.AllMask, null, null, null, null, null);
             trace = VesselProject.Record(caseMachines, new VesselProjection([cc.Lane]), ticks, caseEdits);
             if (trace.RefusalKind != VesselTraceRefusalKind.None)
             {
@@ -630,7 +701,8 @@ public static class VesselCertify
         IReadOnlyList<VesselTimedEdit> caseEdits,
         int ticks,
         VesselProjectedTrace sharedTrace,
-        Dictionary<VesselLaneRef, int> laneIndex)
+        Dictionary<VesselLaneRef, int> laneIndex,
+        Func<int, bool> tryReserve)
     {
         if (wc.Window.First < 0 || wc.Window.Last < wc.Window.First || wc.Window.Last > ticks)
             return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Refused, VesselWords.AllMask, null, null, null, null, null);
@@ -643,6 +715,8 @@ public static class VesselCertify
         }
         else
         {
+            if (!tryReserve(1))
+                return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Unobserved, VesselWords.AllMask, null, null, null, null, null);
             trace = VesselProject.Record(caseMachines, new VesselProjection([wc.Lane]), ticks, caseEdits);
             if (trace.RefusalKind != VesselTraceRefusalKind.None)
             {
