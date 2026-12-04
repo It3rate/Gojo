@@ -17,7 +17,10 @@ public enum VesselRegime
     Live,
 
     /// <summary>Rewire initial template before execution (Actuate + Rewire at tick 0).</summary>
-    Repair
+    Repair,
+
+    /// <summary>Staged execution and rewiring across ticks 0..horizon (Actuate + Rewire at ticks >= 0, e.g. buried-parcel staging).</summary>
+    Staged
 }
 
 /// <summary>Structural anchor kind extracted from an unmet goal term or pressure witness.</summary>
@@ -30,7 +33,12 @@ public enum VesselAnchorKind
     PipeCondition,
     FlowOrigin,
     FlowAgency,
-    OpenSlot
+    OpenSlot,
+    TypedRoomBlocked,
+    TypedContamination,
+    TypedDelivery,
+    HeadBlocked,
+    BuriedParcel
 }
 
 /// <summary>One concrete structural anchor that constrains candidate skeleton bindings.</summary>
@@ -43,7 +51,10 @@ public sealed record VesselAnchor(
     int? WantMask,
     IReadOnlyList<int> CounterpartOwners,
     IReadOnlyList<int> PipeOwners,
-    int CaseIndex = 0);
+    int CaseIndex = 0,
+    int? KindIndex = null,
+    int? ParcelId = null,
+    int? ClauseIndex = null);
 
 /// <summary>One concrete lowered proposal emitted by a binding source.
 /// <paramref name="Lens"/> is human diagnostic metadata only and is never read by verification or planning logic.
@@ -91,13 +102,14 @@ public static class VesselSkeletons
         var tokens = edit.Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         if (tokens.Length == 0)
             return false;
-        return tokens[0] is "cut" or "recruit" or "ungate" or "gate";
+        return tokens[0] is "cut" or "recruit" or "ungate" or "gate" or "mask" or "width";
     }
 
     public static bool IsAllowedInRegime(VesselEditClass cls, VesselRegime regime) => regime switch
     {
         VesselRegime.Live => cls == VesselEditClass.Actuate,
         VesselRegime.Repair => cls is VesselEditClass.Actuate or VesselEditClass.Rewire,
+        VesselRegime.Staged => cls is VesselEditClass.Actuate or VesselEditClass.Rewire,
         _ => false
     };
 

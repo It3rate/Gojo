@@ -35,7 +35,7 @@ public sealed record VesselWordClause(
 /// <summary>Origin and agency constraint over accepted material crossings resolved through proxies.
 /// <paramref name="Cell"/> = <c>null</c> matches any owned cell of <paramref name="Machine"/>.
 /// <paramref name="Direction"/> is <c>Bit(After)</c> (into cell) or <c>Bit(Before)</c> (out of cell).
-/// Empty owner lists mean unconstrained.</summary>
+/// Empty owner lists mean unconstrained. Optional <paramref name="Kind"/> filters to one local kind on <paramref name="Machine"/>.</summary>
 public sealed record VesselFlowTerm(
     int Machine,
     int? Cell,
@@ -44,7 +44,49 @@ public sealed record VesselFlowTerm(
     IReadOnlyList<int> PipeOwners,
     VesselTickWindow Window,
     int MinAccepted = 1,
-    int? MaxAccepted = null) : VesselGoalClause;
+    int? MaxAccepted = null,
+    int? Kind = null) : VesselGoalClause;
+
+/// <summary>Asserts whether a specific positive parcel <paramref name="ParcelId"/> is present in
+/// <c>(Machine, Cell)</c> (and optionally at exact <paramref name="DepthFromHead"/>, where <c>0</c>
+/// is front of FIFO / top of LIFO) across <paramref name="Window"/>.</summary>
+public sealed record VesselParcelAtClause(
+    int Machine,
+    int Cell,
+    int ParcelId,
+    VesselTickWindow Window,
+    bool Present = true,
+    int? DepthFromHead = null,
+    VesselWindowQuantifier Quantifier = VesselWindowQuantifier.All,
+    int? SeedPart = null) : VesselGoalClause;
+
+/// <summary>Asserts whether a specific positive parcel <paramref name="ParcelId"/> crossed in
+/// <paramref name="Direction"/> (<c>Bit(After)</c> into or <c>Bit(Before)</c> out of <c>(Machine, Cell)</c>)
+/// during <paramref name="Window"/>, optionally requiring retained non-erased identity (<paramref name="RequireRetained"/>).</summary>
+public sealed record VesselParcelDeliveredClause(
+    int Machine,
+    int? Cell,
+    int ParcelId,
+    int Direction,
+    IReadOnlyList<int> CounterpartOwners,
+    IReadOnlyList<int> PipeOwners,
+    VesselTickWindow Window,
+    bool Expected = true,
+    bool RequireRetained = true,
+    int? SeedPart = null) : VesselGoalClause;
+
+/// <summary>Asserts the exact or relative crossing order of parcels in <paramref name="Direction"/>
+/// (<c>Bit(After)</c> arrival order or <c>Bit(Before)</c> exit order) at <c>(Machine, Cell)</c>
+/// during <paramref name="Window"/>. When <paramref name="ExactSequence"/> is true, anonymous <c>0</c>
+/// or unlisted crossings cannot be silently filtered out.</summary>
+public sealed record VesselOrderClause(
+    int Machine,
+    int? Cell,
+    IReadOnlyList<int> ExpectedParcelIds,
+    int Direction,
+    VesselTickWindow Window,
+    bool ExactSequence = true,
+    IReadOnlyList<int>? SeedParts = null) : VesselGoalClause;
 
 /// <summary>Wraps Core <see cref="VesselPhase.Check"/> directly.</summary>
 public sealed record VesselPhaseGoalClause(
@@ -102,7 +144,10 @@ public sealed record VesselGoalTermDiff(
     int? ObservedAmount,
     VesselPhaseEvidence? PhaseEvidence,
     VesselExpectationEvidence? ExpectationEvidence,
-    VesselPassivityEvidence? PassivityEvidence);
+    VesselPassivityEvidence? PassivityEvidence)
+{
+    public bool IdentityErased { get; init; }
+}
 
 /// <summary>Structured goal evaluation summary supporting honest partial-progress inspection.</summary>
 public sealed record VesselGoalDiff(

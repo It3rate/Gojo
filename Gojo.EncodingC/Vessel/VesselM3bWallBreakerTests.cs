@@ -1,13 +1,11 @@
 using Gojo.Encoding.Core.Vessel;
-using Gojo.EncodingC.Vessel.Identity;
 using Gojo.EncodingC.Vessel.Nouns;
 using Gojo.EncodingC.Vessel.Plan;
-using Gojo.EncodingC.Vessel.Typed;
 using Xunit;
 
 namespace Gojo.EncodingC.Vessel;
 
-/// <summary>Suite K (M3b-2): Wall-breaker scenarios proving W-identity resolves all 3 M3a walls:
+/// <summary>Suite K (Core V4): Wall-breaker scenarios proving W-identity resolves all 3 M3a walls:
 /// K1 Coat-Check / Valet exact return vs IdentitySwap vs Bag IdentityErased,
 /// K2 FIFO Milk-Rotation vs LIFO Plate-Stack (same K=1 counts/caps),
 /// K3 LIFO Dead-End Garage / Buried-Cargo Planner (HeadBlocked, d=1, d=2, negative, tight meter),
@@ -19,7 +17,7 @@ public sealed class VesselM3bWallBreakerTests
     [Fact]
     public void K1_CoatCheckValet_ExactReturn_Vs_IdentitySwap_Vs_BagErasure()
     {
-        var driver = VesselIdText.Parse("""
+        var driver = VesselParser.Parse("""
             T 4
             M
             C 4 F [1]
@@ -28,21 +26,21 @@ public sealed class VesselM3bWallBreakerTests
             P~ 1-0 1
             """).Machines[0];
 
-        var honestBody = VesselIdText.Parse("""
+        var honestBody = VesselParser.Parse("""
             T 4
             M
             C 4 F []
             O c0
             """).Machines[0];
 
-        var swappedValet = VesselIdText.Parse("""
+        var swappedValet = VesselParser.Parse("""
             T 4
             M
             C 4 F [99]
             O c0
             """).Machines[0];
 
-        var bagCloakroom = VesselIdText.Parse("""
+        var bagCloakroom = VesselParser.Parse("""
             T 4
             M
             C 4 0
@@ -56,85 +54,83 @@ public sealed class VesselM3bWallBreakerTests
             new(0, 3, "cut 1")
         };
 
-        // Slice A: exact return in Response (no separate protected clause)
-        var responseSlice = new VesselIdSlice(
-            Ports: [new VesselTypedSlicePort(VesselPortKind.Material, VesselPortDir.In)],
+        var noun = new VesselNoun(VesselNounRef.Single(0));
+        var bind = new VesselFacetBinding(noun.Body, [0]);
+
+        var responseSlice = new VesselFacetSlice(
+            Ports: [new VesselSlicePort(VesselPortKind.Material, VesselPortDir.In)],
             Drivers: [driver],
             PortSlots: [new VesselSliceDriverEndpoint(0, VesselSlotKind.Proxy, 1, DriverPublishes: false)],
-            Response: new VesselIdGoal(
+            Response: new VesselPhysicalGoal(
                 Ticks: 4,
                 Cases:
                 [
-                    new VesselIdGoalCase(
+                    new VesselGoalCase(
                         Probe: probe,
                         InertMachines: [],
-                        Clauses: [new VesselIdParcelAtClause(0, 0, ParcelId: 1, new VesselTickWindow(4, 4), Present: true)])
+                        Clauses: [new VesselParcelAtClause(0, 0, ParcelId: 1, new VesselTickWindow(4, 4), Present: true)])
                 ]));
 
-        var honestRes = VesselIdHarness.Evaluate(honestBody, responseSlice, [0]);
-        Assert.Equal(VesselAffordance.Supports, honestRes.Affordance);
-        Assert.Equal(VesselIdBreakKind.None, honestRes.BreakKind);
+        var honestRes = VesselHarness.Evaluate([honestBody], noun, responseSlice, bind);
+        Assert.Equal(VesselAffordance.Supports, honestRes.Classification.Verdict);
+        Assert.Empty(honestRes.Classification.Collateral);
         Assert.True(honestRes.CallerUntouched);
 
-        var swapRespRes = VesselIdHarness.Evaluate(swappedValet, responseSlice, [0]);
-        Assert.Equal(VesselAffordance.Resists, swapRespRes.Affordance);
-        Assert.Equal(VesselIdBreakKind.None, swapRespRes.BreakKind);
+        var swapRespRes = VesselHarness.Evaluate([swappedValet], noun, responseSlice, bind);
+        Assert.Equal(VesselAffordance.Resists, swapRespRes.Classification.Verdict);
+        Assert.Empty(swapRespRes.Classification.Collateral);
 
-        var bagRespRes = VesselIdHarness.Evaluate(bagCloakroom, responseSlice, [0]);
-        Assert.Equal(VesselAffordance.Resists, bagRespRes.Affordance);
-        Assert.Equal(VesselIdBreakKind.None, bagRespRes.BreakKind);
-        Assert.True(bagRespRes.IdentityErasedInResponse);
+        var bagRespRes = VesselHarness.Evaluate([bagCloakroom], noun, responseSlice, bind);
+        Assert.Equal(VesselAffordance.Resists, bagRespRes.Classification.Verdict);
+        Assert.Empty(bagRespRes.Classification.Collateral);
+        Assert.True(bagRespRes.Classification.IdentityErasedInResponse);
 
-        // Slice B: customer expects a return of count >= 1 in Response, while exact parcel 1 ownership is PROTECTED!
-        var protectedReturnSlice = new VesselIdSlice(
-            Ports: [new VesselTypedSlicePort(VesselPortKind.Material, VesselPortDir.In)],
+        var protectedReturnSlice = new VesselFacetSlice(
+            Ports: [new VesselSlicePort(VesselPortKind.Material, VesselPortDir.In)],
             Drivers: [driver],
             PortSlots: [new VesselSliceDriverEndpoint(0, VesselSlotKind.Proxy, 1, DriverPublishes: false)],
-            Response: new VesselIdGoal(
+            Response: new VesselPhysicalGoal(
                 Ticks: 4,
                 Cases:
                 [
-                    new VesselIdGoalCase(
+                    new VesselGoalCase(
                         Probe: probe,
                         InertMachines: [],
                         Clauses:
                         [
-                            new VesselIdTypedClause(new VesselTypedCountClause(
-                                new VesselTypedLaneRef(0, new VesselRef(VesselRefKind.Cell, 0), Kind: 0),
-                                new VesselTickWindow(4, 4), Min: 1))
+                            new VesselCountClause(
+                                new VesselLaneRef(0, new VesselRef(VesselRefKind.Cell, 0), Kind: 0),
+                                new VesselTickWindow(4, 4), Min: 1)
                         ])
                 ]));
 
-        var protectedExact = new VesselIdClause[]
+        var protectedExact = new VesselGoalClause[]
         {
-            // Machine 1 in composed world is the customer driver; ParcelId 1 is driver's parcel 1 (rebased by Harness)
-            new VesselIdParcelAtClause(1, 0, ParcelId: 1, new VesselTickWindow(4, 4), Present: true)
+            new VesselParcelAtClause(1, 0, ParcelId: 1, new VesselTickWindow(4, 4), Present: true)
         };
 
-        var honestProt = VesselIdHarness.Evaluate(honestBody, protectedReturnSlice, [0], protectedExact);
-        Assert.Equal(VesselAffordance.Supports, honestProt.Affordance);
-        Assert.Equal(VesselIdBreakKind.None, honestProt.BreakKind);
+        var honestProt = VesselHarness.Evaluate([honestBody], noun, protectedReturnSlice, bind, protectedClauses: protectedExact);
+        Assert.Equal(VesselAffordance.Supports, honestProt.Classification.Verdict);
+        Assert.Empty(honestProt.Classification.Collateral);
 
-        var swapProt = VesselIdHarness.Evaluate(swappedValet, protectedReturnSlice, [0], protectedExact);
-        Assert.Equal(VesselAffordance.Breaks, swapProt.Affordance);
-        Assert.Equal(VesselIdBreakKind.IdentitySwap, swapProt.BreakKind);
+        var swapProt = VesselHarness.Evaluate([swappedValet], noun, protectedReturnSlice, bind, protectedClauses: protectedExact);
+        Assert.Equal(VesselAffordance.Breaks, swapProt.Classification.Verdict);
+        Assert.Contains(swapProt.Classification.Collateral, c => c.Kind == VesselBreakKind.IdentitySwap);
 
-        var bagProt = VesselIdHarness.Evaluate(bagCloakroom, protectedReturnSlice, [0], protectedExact);
-        Assert.Equal(VesselAffordance.Breaks, bagProt.Affordance);
-        Assert.NotEqual(VesselIdBreakKind.IdentitySwap, bagProt.BreakKind);
-        Assert.Equal(VesselIdBreakKind.ProtectedDeviation, bagProt.BreakKind);
+        var bagProt = VesselHarness.Evaluate([bagCloakroom], noun, protectedReturnSlice, bind, protectedClauses: protectedExact);
+        Assert.Equal(VesselAffordance.Breaks, bagProt.Classification.Verdict);
+        Assert.DoesNotContain(bagProt.Classification.Collateral, c => c.Kind == VesselBreakKind.IdentitySwap);
+        Assert.Contains(bagProt.Classification.Collateral, c => c.Kind == VesselBreakKind.ProtectedDeviation);
     }
 
     [Fact]
     public void K2_FifoMilkRotation_Vs_LifoPlateStack_IdenticalCountsAndKinds()
     {
-        // All 3 bodies have identical K=1, cap=4, empty cell 0, single published port c0!
-        var fifoShelf = VesselIdText.Parse("T 6\nM\nC 4 F []\nO c0\n").Machines[0];
-        var lifoStack = VesselIdText.Parse("T 6\nM\nC 4 L []\nO c0\n").Machines[0];
-        var bagBin = VesselIdText.Parse("T 6\nM\nC 4 0\nO c0\n").Machines[0];
+        var fifoShelf = VesselParser.Parse("T 6\nM\nC 4 F []\nO c0\n").Machines[0];
+        var lifoStack = VesselParser.Parse("T 6\nM\nC 4 L []\nO c0\n").Machines[0];
+        var bagBin = VesselParser.Parse("T 6\nM\nC 4 0\nO c0\n").Machines[0];
 
-        // Load-then-drain driver: loads [1, 2] into body at t=1..2, then recruits drain at @3!
-        var driver = VesselIdText.Parse("""
+        var driver = VesselParser.Parse("""
             T 6
             M
             C 4 F [1,2]
@@ -144,39 +140,42 @@ public sealed class VesselM3bWallBreakerTests
             P~ 2-1 1
             """).Machines[0];
 
-        VesselIdSlice MakeOrderSlice(int[] expectedOrder) => new(
-            Ports: [new VesselTypedSlicePort(VesselPortKind.Material, VesselPortDir.In)],
+        var noun = new VesselNoun(VesselNounRef.Single(0));
+        var bind = new VesselFacetBinding(noun.Body, [0]);
+
+        VesselFacetSlice MakeOrderSlice(int[] expectedOrder) => new(
+            Ports: [new VesselSlicePort(VesselPortKind.Material, VesselPortDir.In)],
             Drivers: [driver],
             PortSlots: [new VesselSliceDriverEndpoint(0, VesselSlotKind.Proxy, 2, DriverPublishes: false)],
-            Response: new VesselIdGoal(
+            Response: new VesselPhysicalGoal(
                 Ticks: 6,
                 Cases:
                 [
-                    new VesselIdGoalCase(
+                    new VesselGoalCase(
                         Probe: [new VesselTimedEdit(0, 3, "recruit 1")],
                         InertMachines: [],
                         Clauses:
                         [
-                            new VesselIdOrderClause(0, Cell: 1, expectedOrder, BitAfter, new VesselTickWindow(1, 6), ExactSequence: true)
+                            new VesselOrderClause(0, Cell: 1, expectedOrder, BitAfter, new VesselTickWindow(1, 6), ExactSequence: true)
                         ])
                 ]));
 
         var fifoSlice = MakeOrderSlice([1, 2]);
         var lifoSlice = MakeOrderSlice([2, 1]);
 
-        Assert.Equal(VesselAffordance.Supports, VesselIdHarness.Evaluate(fifoShelf, fifoSlice, [0]).Affordance);
-        Assert.Equal(VesselAffordance.Resists, VesselIdHarness.Evaluate(lifoStack, fifoSlice, [0]).Affordance);
-        Assert.Equal(VesselAffordance.Resists, VesselIdHarness.Evaluate(bagBin, fifoSlice, [0]).Affordance);
+        Assert.Equal(VesselAffordance.Supports, VesselHarness.Evaluate([fifoShelf], noun, fifoSlice, bind).Classification.Verdict);
+        Assert.Equal(VesselAffordance.Resists, VesselHarness.Evaluate([lifoStack], noun, fifoSlice, bind).Classification.Verdict);
+        Assert.Equal(VesselAffordance.Resists, VesselHarness.Evaluate([bagBin], noun, fifoSlice, bind).Classification.Verdict);
 
-        Assert.Equal(VesselAffordance.Supports, VesselIdHarness.Evaluate(lifoStack, lifoSlice, [0]).Affordance);
-        Assert.Equal(VesselAffordance.Resists, VesselIdHarness.Evaluate(fifoShelf, lifoSlice, [0]).Affordance);
-        Assert.Equal(VesselAffordance.Resists, VesselIdHarness.Evaluate(bagBin, lifoSlice, [0]).Affordance);
+        Assert.Equal(VesselAffordance.Supports, VesselHarness.Evaluate([lifoStack], noun, lifoSlice, bind).Classification.Verdict);
+        Assert.Equal(VesselAffordance.Resists, VesselHarness.Evaluate([fifoShelf], noun, lifoSlice, bind).Classification.Verdict);
+        Assert.Equal(VesselAffordance.Resists, VesselHarness.Evaluate([bagBin], noun, lifoSlice, bind).Classification.Verdict);
     }
 
     [Fact]
     public void K3a_BuriedCargoPlanner_DistinctKindHeadBlocked_SolvedInOneStep()
     {
-        var scene = VesselIdText.Parse("""
+        var scene = VesselParser.Parse("""
             T 5
             M #2
             C 4 F [1#1,2#0]
@@ -186,32 +185,32 @@ public sealed class VesselM3bWallBreakerTests
             P~ 0-2 1 #1
             """);
 
-        var goal = new VesselIdGoal(
+        var goal = new VesselPhysicalGoal(
             Ticks: 5,
             Cases:
             [
-                new VesselIdGoalCase(
+                new VesselGoalCase(
                     Probe: [],
                     InertMachines: [],
                     Clauses:
                     [
-                        new VesselIdParcelAtClause(0, 1, ParcelId: 2, new VesselTickWindow(5, 5), Present: true),
-                        new VesselIdParcelAtClause(0, 2, ParcelId: 1, new VesselTickWindow(5, 5), Present: true)
+                        new VesselParcelAtClause(0, 1, ParcelId: 2, new VesselTickWindow(5, 5), Present: true),
+                        new VesselParcelAtClause(0, 2, ParcelId: 1, new VesselTickWindow(5, 5), Present: true)
                     ])
             ]);
 
-        var res = VesselIdPlanner.Plan(scene.Machines, goal);
-        Assert.True(res.Found);
-        Assert.NotNull(res.WinningCertificate);
-        Assert.Equal(VesselGoalVerdict.Reached, res.WinningCertificate!.Verdict);
-        Assert.Single(res.WinningCertificate.Path.Steps);
-        Assert.Equal("recruit 1", res.WinningCertificate.Path.Steps[0].Edit);
+        var res = VesselPlanner.Plan(scene.Machines, goal, VesselRegime.Staged);
+        Assert.Equal(VesselPlanOutcome.Certified, res.Outcome);
+        var win = res.MinimalClass[0];
+        Assert.Equal(VesselGoalVerdict.Reached, win.Verdict);
+        Assert.Single(win.Path.Steps);
+        Assert.Equal("recruit 1", win.Path.Steps[0].Edit);
     }
 
     [Fact]
     public void K3b_BuriedCargoPlanner_SameKindLifoDepth1_ExistingSpareAndRetarget_NoOverpop_BlockerProtected()
     {
-        var spareScene = VesselIdText.Parse("""
+        var spareScene = VesselParser.Parse("""
             T 4
             M
             C 4 L [1,2]
@@ -221,27 +220,27 @@ public sealed class VesselM3bWallBreakerTests
             P~ 0-2 2
             """);
 
-        var goal = new VesselIdGoal(
+        var goal = new VesselPhysicalGoal(
             Ticks: 4,
             Cases:
             [
-                new VesselIdGoalCase(
+                new VesselGoalCase(
                     Probe: [],
                     InertMachines: [],
                     Clauses:
                     [
-                        new VesselIdParcelAtClause(0, 1, ParcelId: 1, new VesselTickWindow(4, 4), Present: true),
-                        new VesselIdParcelAtClause(0, 1, ParcelId: 2, new VesselTickWindow(0, 4), Present: false),
-                        new VesselIdParcelAtClause(0, 2, ParcelId: 2, new VesselTickWindow(4, 4), Present: true)
+                        new VesselParcelAtClause(0, 1, ParcelId: 1, new VesselTickWindow(4, 4), Present: true),
+                        new VesselParcelAtClause(0, 1, ParcelId: 2, new VesselTickWindow(0, 4), Present: false),
+                        new VesselParcelAtClause(0, 2, ParcelId: 2, new VesselTickWindow(4, 4), Present: true)
                     ])
             ]);
 
-        var spareRes = VesselIdPlanner.Plan(spareScene.Machines, goal, new VesselPlanBudget(MaxSteps: 6, MaxForks: 48, MaxRecordings: 96));
-        Assert.True(spareRes.Found);
-        Assert.Equal(VesselGoalVerdict.Reached, spareRes.WinningCertificate!.Verdict);
-        Assert.True(spareRes.WinningCertificate.CallerUntouched);
+        var spareRes = VesselPlanner.Plan(spareScene.Machines, goal, VesselRegime.Staged);
+        Assert.Equal(VesselPlanOutcome.Certified, spareRes.Outcome);
+        Assert.Equal(VesselGoalVerdict.Reached, spareRes.MinimalClass[0].Verdict);
+        Assert.True(spareRes.MinimalClass[0].CallerUntouched);
 
-        var retargetScene = VesselIdText.Parse("""
+        var retargetScene = VesselParser.Parse("""
             T 4
             M
             C 4 L [1,2]
@@ -251,18 +250,19 @@ public sealed class VesselM3bWallBreakerTests
             P 0-1 1
             """);
 
-        var retargetRes = VesselIdPlanner.Plan(retargetScene.Machines, goal);
-        Assert.True(retargetRes.Found);
-        Assert.Equal(VesselGoalVerdict.Reached, retargetRes.WinningCertificate!.Verdict);
-        Assert.Equal(2, retargetRes.WinningCertificate.Path.Steps.Count);
-        Assert.Equal("@0:retarget 0 0-2", $"@{retargetRes.WinningCertificate.Path.Steps[0].AtTick}:{retargetRes.WinningCertificate.Path.Steps[0].Edit}");
-        Assert.Equal("@2:retarget 0 0-1", $"@{retargetRes.WinningCertificate.Path.Steps[1].AtTick}:{retargetRes.WinningCertificate.Path.Steps[1].Edit}");
+        var retargetRes = VesselPlanner.Plan(retargetScene.Machines, goal, VesselRegime.Staged);
+        Assert.Equal(VesselPlanOutcome.Certified, retargetRes.Outcome);
+        var win = retargetRes.MinimalClass[0];
+        Assert.Equal(VesselGoalVerdict.Reached, win.Verdict);
+        Assert.Equal(2, win.Path.Steps.Count);
+        Assert.Equal("@0:retarget 0 0-2", $"@{win.Path.Steps[0].AtTick}:{win.Path.Steps[0].Edit}");
+        Assert.Equal("@2:retarget 0 0-1", $"@{win.Path.Steps[1].AtTick}:{win.Path.Steps[1].Edit}");
     }
 
     [Fact]
     public void K3c_BuriedCargoPlanner_SameKindLifoDepth2_ExactDPlusOneSwitch()
     {
-        var scene = VesselIdText.Parse("""
+        var scene = VesselParser.Parse("""
             T 5
             M
             C 4 L [1,2,3]
@@ -271,33 +271,34 @@ public sealed class VesselM3bWallBreakerTests
             P 0-1 1
             """);
 
-        var goal = new VesselIdGoal(
+        var goal = new VesselPhysicalGoal(
             Ticks: 5,
             Cases:
             [
-                new VesselIdGoalCase(
+                new VesselGoalCase(
                     Probe: [],
                     InertMachines: [],
                     Clauses:
                     [
-                        new VesselIdParcelAtClause(0, 1, ParcelId: 1, new VesselTickWindow(5, 5), Present: true),
-                        new VesselIdParcelAtClause(0, 1, ParcelId: 2, new VesselTickWindow(0, 5), Present: false),
-                        new VesselIdParcelAtClause(0, 1, ParcelId: 3, new VesselTickWindow(0, 5), Present: false),
-                        new VesselIdParcelAtClause(0, 2, ParcelId: 2, new VesselTickWindow(5, 5), Present: true),
-                        new VesselIdParcelAtClause(0, 2, ParcelId: 3, new VesselTickWindow(5, 5), Present: true)
+                        new VesselParcelAtClause(0, 1, ParcelId: 1, new VesselTickWindow(5, 5), Present: true),
+                        new VesselParcelAtClause(0, 1, ParcelId: 2, new VesselTickWindow(0, 5), Present: false),
+                        new VesselParcelAtClause(0, 1, ParcelId: 3, new VesselTickWindow(0, 5), Present: false),
+                        new VesselParcelAtClause(0, 2, ParcelId: 2, new VesselTickWindow(5, 5), Present: true),
+                        new VesselParcelAtClause(0, 2, ParcelId: 3, new VesselTickWindow(5, 5), Present: true)
                     ])
             ]);
 
-        var res = VesselIdPlanner.Plan(scene.Machines, goal);
-        Assert.True(res.Found);
-        Assert.Equal(VesselGoalVerdict.Reached, res.WinningCertificate!.Verdict);
-        Assert.Equal(3, res.WinningCertificate.Path.Steps[1].AtTick);
+        var res = VesselPlanner.Plan(scene.Machines, goal, VesselRegime.Staged);
+        Assert.Equal(VesselPlanOutcome.Certified, res.Outcome);
+        var win = res.MinimalClass[0];
+        Assert.Equal(VesselGoalVerdict.Reached, win.Verdict);
+        Assert.Equal(3, win.Path.Steps[1].AtTick);
     }
 
     [Fact]
     public void K3d_BuriedCargoPlanner_NoStagingRoom_And_TightMeter_AreHonest()
     {
-        var cramped = VesselIdText.Parse("""
+        var cramped = VesselParser.Parse("""
             T 4
             M
             C 4 L [1,2]
@@ -305,25 +306,25 @@ public sealed class VesselM3bWallBreakerTests
             P 0-1 1
             """);
 
-        var goal = new VesselIdGoal(
+        var goal = new VesselPhysicalGoal(
             Ticks: 4,
             Cases:
             [
-                new VesselIdGoalCase(
+                new VesselGoalCase(
                     Probe: [],
                     InertMachines: [],
                     Clauses:
                     [
-                        new VesselIdParcelAtClause(0, 1, ParcelId: 1, new VesselTickWindow(4, 4), Present: true),
-                        new VesselIdParcelAtClause(0, 1, ParcelId: 2, new VesselTickWindow(0, 4), Present: false)
+                        new VesselParcelAtClause(0, 1, ParcelId: 1, new VesselTickWindow(4, 4), Present: true),
+                        new VesselParcelAtClause(0, 1, ParcelId: 2, new VesselTickWindow(0, 4), Present: false)
                     ])
             ]);
 
-        var noRoom = VesselIdPlanner.Plan(cramped.Machines, goal);
-        Assert.False(noRoom.Found);
-        Assert.False(noRoom.MeterExhausted);
+        var noRoom = VesselPlanner.Plan(cramped.Machines, goal, VesselRegime.Staged);
+        Assert.Equal(VesselPlanOutcome.Unresolved, noRoom.Outcome);
+        Assert.NotEqual(VesselPlanCause.BudgetExhausted, noRoom.Cause);
 
-        var solvable = VesselIdText.Parse("""
+        var solvable = VesselParser.Parse("""
             T 4
             M
             C 4 L [1,2]
@@ -331,16 +332,17 @@ public sealed class VesselM3bWallBreakerTests
             C 4 F []
             P 0-1 1
             """);
-        var tightMeter = new FixedRecordingMeter(maxRecordings: 1);
-        var tightRes = VesselIdPlanner.Plan(solvable.Machines, goal, meter: tightMeter);
-        Assert.False(tightRes.Found);
-        Assert.True(tightRes.MeterExhausted);
+        var tightMeter = new FixedRecordingMeter(maxRecordings: 2);
+        var tightRes = VesselPlanner.Plan(solvable.Machines, goal, VesselRegime.Staged, meter: tightMeter);
+        Assert.Equal(VesselPlanOutcome.Unresolved, tightRes.Outcome);
+        Assert.Equal(VesselPlanCause.BudgetExhausted, tightRes.Cause);
+        Assert.True(tightMeter.Exhausted);
     }
 
     [Fact]
     public void K4_BorrowAndReturn_AcrossKindBijectionSeam_PreservesPositiveParcelId()
     {
-        var m0 = VesselIdText.Parse("""
+        var m0 = VesselParser.Parse("""
             T 3
             M #2
             C 4 F [7#0]
@@ -350,28 +352,28 @@ public sealed class VesselM3bWallBreakerTests
             P~ 2-1 1
             """).Machines[0];
 
-        var m1 = VesselIdText.Parse("""
+        var m1 = VesselParser.Parse("""
             T 3
             M #2
             C 4 F []
             O c0
             """).Machines[0];
 
-        var stitched = VesselIdStitch.Stitch(
+        var stitched = VesselStitch.Stitch(
             [m0, m1],
-            [new VesselTypedBinding(0, VesselSlotKind.Proxy, 2, 1, 0, KindMap: [1, 0])]);
-        Assert.True(stitched.Ok);
+            [new VesselBinding(0, VesselSlotKind.Proxy, 2, 1, 0, KindMap: [1, 0])]);
+        Assert.NotNull(stitched.Machines);
 
-        var trace = VesselIdPressure.Record(
-            stitched.Machines,
+        var trace = VesselPressureRead.Record(
+            stitched.Machines!,
             ticks: 3,
             edits: [new VesselTimedEdit(0, 2, "recruit 1")]);
 
-        var t1M1 = trace.IdSnapshots[1].States[1].Parcels[0];
+        var t1M1 = trace.Snapshots[1].States[1].Parcels![0];
         Assert.Single(t1M1);
         Assert.Equal(new VesselParcel(7, 1), t1M1[0]);
 
-        var t2M0 = trace.IdSnapshots[2].States[0].Parcels[1];
+        var t2M0 = trace.Snapshots[2].States[0].Parcels![1];
         Assert.Single(t2M0);
         Assert.Equal(new VesselParcel(7, 0), t2M0[0]);
 

@@ -1,9 +1,9 @@
 namespace Gojo.Encoding.Core.Vessel;
 
-/// <summary>One observable lane of a world: a reference read on one machine.</summary>
-public readonly record struct VesselLaneRef(int Machine, VesselRef Ref)
+/// <summary>One observable lane of a world: a reference read on one machine (with optional V4 local <paramref name="Kind"/>).</summary>
+public readonly record struct VesselLaneRef(int Machine, VesselRef Ref, int? Kind = null)
 {
-    public override string ToString() => $"M{Machine}.{Ref}";
+    public override string ToString() => Kind is int k ? $"M{Machine}.{Ref}#{k}" : $"M{Machine}.{Ref}";
 }
 
 /// <summary>One concrete pipe whose accepted flow and cumulative total are sampled directly
@@ -81,7 +81,10 @@ public sealed record VesselProjectedTrace(
     VesselTraceRefusalKind RefusalKind,
     string? Refusal,
     uint Revision,
-    uint WorldRevision = 0);
+    uint WorldRevision = 0)
+{
+    public bool QuantumWorkCapped { get; init; }
+}
 
 /// <summary>A de-stuttered step: consecutive samples whose projected values did not
 /// change, unless a mark was passed between them or a selected passage carried nonzero
@@ -123,7 +126,7 @@ public static class VesselProject
         {
             foreach (var te in all.Where(e => e.AtTick == tick))
             {
-                if (!VesselEdits.TryApply(copy[te.MachineIndex], te.Edit, out var why))
+                if (!VesselEdits.TryApply(copy[te.MachineIndex], te.Edit, out var why, out _, scope: copy, machineIndex: te.MachineIndex))
                     return $"M{te.MachineIndex} edit '{te.Edit}' @{tick}: {why}";
             }
             return null;
@@ -149,7 +152,17 @@ public static class VesselProject
         var world = new VesselWorld(copy);
         var openSlotNotes = new List<string>();
         var worldRefusals = new List<string>();
+        void HarvestStructuralRefusals()
+        {
+            foreach (var sr in world.StructuralRefusals)
+            {
+                var msg = $"V4 structural refusal: {sr.Kind}";
+                if (!worldRefusals.Contains(msg))
+                    worldRefusals.Add(msg);
+            }
+        }
         ClassifyRefusals(copy, world.Refused, openSlotNotes, worldRefusals);
+        HarvestStructuralRefusals();
         world.Init();
 
         var rows = new List<IReadOnlyList<VesselProjectedValue>>();
@@ -163,7 +176,7 @@ public static class VesselProject
             var jr = new List<bool>(projection.Lanes.Count);
             foreach (var lane in projection.Lanes)
             {
-                row.Add(Read(copy[lane.Machine], lane.Ref));
+                row.Add(Read(copy[lane.Machine], lane));
                 jr.Add(copy[lane.Machine].Jumps != prevJumps[lane.Machine]);
             }
             var pr = new List<VesselPassageSample>(passages.Count);
@@ -179,18 +192,28 @@ public static class VesselProject
             passageRows.Add(pr);
         }
 
+        var quantumWorkCapped = false;
         Snap();
         for (var t = 1; t <= ticks; t++)
         {
             if (Apply(t) is { } rt)
                 return Refused(VesselTraceRefusalKind.EditRefused, rt);
+            HarvestStructuralRefusals();
             world.Tick();
+            if (world.LastTick?.QuantumWorkCapped == true)
+                quantumWorkCapped = true;
             ClassifyRefusals(copy, world.Refused, openSlotNotes, worldRefusals);
+            HarvestStructuralRefusals();
             Snap();
         }
+        if (quantumWorkCapped && !worldRefusals.Contains("quantum work cap reached"))
+            worldRefusals.Add("quantum work cap reached");
         return new VesselProjectedTrace(
             projection, laneMeta, rows, jumped, passageRows,
-            openSlotNotes, worldRefusals, VesselTraceRefusalKind.None, null, revision, worldRevision);
+            openSlotNotes, worldRefusals, VesselTraceRefusalKind.None, null, revision, worldRevision)
+        {
+            QuantumWorkCapped = quantumWorkCapped
+        };
     }
 
     /// <summary>Structurally separates pipes touching an unbound formal proxy (<c>C ?</c>)
@@ -237,9 +260,16 @@ public static class VesselProject
             VesselRefKind.Socket => m.Sockets.Count,
             _ => m.Cap.Count
         };
-        return lane.Ref.Index >= 0 && lane.Ref.Index < limit
-            ? null
-            : $"projection names {lane}, which does not exist";
+        if (lane.Ref.Index < 0 || lane.Ref.Index >= limit)
+            return $"projection names {lane}, which does not exist";
+        if (lane.Kind is int k)
+        {
+            if (lane.Ref.Kind != VesselRefKind.Cell)
+                return $"projection names kind #{k} on non-cell lane {lane}";
+            if (k < 0 || k >= m.KindCount)
+                return $"projection names kind #{k} outside M{lane.Machine} KindCount={m.KindCount}";
+        }
+        return null;
     }
 
     private static string? PassageProblem(IReadOnlyList<VesselMachine> machines, VesselPassageAddress passage)
@@ -266,12 +296,16 @@ public static class VesselProject
         return new VesselLaneMeta(false, null, null, null);
     }
 
-    private static VesselProjectedValue Read(VesselMachine m, VesselRef r)
+    private static VesselProjectedValue Read(VesselMachine m, VesselLaneRef lane)
     {
+        var r = lane.Ref;
         if (r.Kind == VesselRefKind.Cell)
         {
             var open = m.Proxy.TryGetValue(r.Index, out var ep) && ep.Formal;
-            return new VesselProjectedValue(VesselLaneValue.Count(m.Count(r.Index)), open);
+            var cnt = lane.Kind is int k && m.World is not null
+                ? m.World.CountKind(lane.Machine, r.Index, k)
+                : m.Count(r.Index);
+            return new VesselProjectedValue(VesselLaneValue.Count(cnt), open);
         }
         var formalSocket = r.Kind == VesselRefKind.Socket && m.Sockets[r.Index].Formal;
         return new VesselProjectedValue(VesselLaneValue.Word(m.Word(r, m.State!)), formalSocket);
@@ -303,7 +337,7 @@ public static class VesselProject
         int ticks,
         IReadOnlyList<VesselTimedEdit> edits)
     {
-        var lanes = string.Join(",", projection.Lanes.Select(l => $"{l.Machine}.{l.Ref}"));
+        var lanes = string.Join(",", projection.Lanes.Select(l => l.Kind is int k ? $"{l.Machine}.{l.Ref}#{k}" : $"{l.Machine}.{l.Ref}"));
         var passages = projection.Passages is { Count: > 0 }
             ? "|" + string.Join(",", projection.Passages.Select(p => $"{p.Machine}.P{p.Pipe}"))
             : string.Empty;

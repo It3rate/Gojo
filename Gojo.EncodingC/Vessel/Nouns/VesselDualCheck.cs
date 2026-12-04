@@ -337,7 +337,7 @@ public static class VesselDualCheck
         var bodyCount = binding.Body.MachineCount;
         var bodyMachines = new List<VesselMachine>(bodyCount);
         for (var i = 0; i < bodyCount; i++)
-            bodyMachines.Add(scene[binding.Body.FirstMachine + i].Clone());
+            bodyMachines.Add(VesselHarness.CloneAndRebaseBodyMachine(scene[binding.Body.FirstMachine + i], binding.Body));
 
         var parts = new List<VesselAssembly>
         {
@@ -350,10 +350,16 @@ public static class VesselDualCheck
             var localM = binding.LocalMachineFor(pi);
             var lane = binding.PortLanes[pi];
             var slot = slice.PortSlots[pi];
+            var kmap = slice.Ports[pi].KindMap;
             if (slot.DriverPublishes)
-                partBindings.Add(new VesselPartBinding(0, localM, slot.Kind, lane, 1, slot.DriverMachine, slot.Index));
+            {
+                var bodyToDriver = VesselHarness.InvertIfBijection(kmap, bodyMachines[localM].KindCount, slice.Drivers[slot.DriverMachine].KindCount);
+                partBindings.Add(new VesselPartBinding(0, localM, slot.Kind, lane, 1, slot.DriverMachine, slot.Index, KindMap: bodyToDriver));
+            }
             else
-                partBindings.Add(new VesselPartBinding(1, slot.DriverMachine, slot.Kind, slot.Index, 0, localM, lane));
+            {
+                partBindings.Add(new VesselPartBinding(1, slot.DriverMachine, slot.Kind, slot.Index, 0, localM, lane, KindMap: kmap));
+            }
         }
 
         var combined = VesselAssemble.Combine(parts, partBindings);
@@ -398,20 +404,24 @@ public static class VesselDualCheck
     private static string RemapEditText(string edit, int[] newForOld)
     {
         var tokens = (edit ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        if (tokens.Length == 3 && tokens[0] == "plug" && VesselText.TryParseEndpoint(tokens[2], out var epPlug, out _) && !epPlug.Formal)
+        if (tokens.Length is 3 or 4 && tokens[0] == "plug" && VesselText.TryParseEndpoint(tokens[2], out var epPlug, out _) && !epPlug.Formal)
         {
             var np = epPlug.Peer >= 0 && epPlug.Peer < newForOld.Length ? newForOld[epPlug.Peer] : epPlug.Peer;
-            return $"plug {tokens[1]} {np}.{epPlug.Lane}";
+            return tokens.Length == 4
+                ? $"plug {tokens[1]} {np}.{epPlug.Lane} {tokens[3]}"
+                : $"plug {tokens[1]} {np}.{epPlug.Lane}";
         }
         if (tokens.Length == 2 && tokens[0] == "socket" && VesselText.TryParseEndpoint(tokens[1], out var epSock, out _) && !epSock.Formal)
         {
             var np = epSock.Peer >= 0 && epSock.Peer < newForOld.Length ? newForOld[epSock.Peer] : epSock.Peer;
             return $"socket {np}.{epSock.Lane}";
         }
-        if (tokens.Length == 2 && tokens[0] == "cell" && tokens[1] != "*" && VesselText.TryParseEndpoint(tokens[1], out var epCell, out _) && !epCell.Formal)
+        if (tokens.Length is 2 or 3 && tokens[0] == "cell" && tokens[1] != "*" && VesselText.TryParseEndpoint(tokens[1], out var epCell, out _) && !epCell.Formal)
         {
             var np = epCell.Peer >= 0 && epCell.Peer < newForOld.Length ? newForOld[epCell.Peer] : epCell.Peer;
-            return $"cell {np}.{epCell.Lane}";
+            return tokens.Length == 3
+                ? $"cell {np}.{epCell.Lane} {tokens[2]}"
+                : $"cell {np}.{epCell.Lane}";
         }
         return edit ?? "";
     }
@@ -429,6 +439,23 @@ public static class VesselDualCheck
             CounterpartOwners = f.CounterpartOwners.Select(m => m + offset).ToArray(),
             PipeOwners = f.PipeOwners.Select(m => m + offset).ToArray()
         },
+        VesselParcelAtClause pa => pa with
+        {
+            Machine = pa.Machine + offset,
+            SeedPart = pa.SeedPart is int sp ? sp + offset : null
+        },
+        VesselParcelDeliveredClause pd => pd with
+        {
+            Machine = pd.Machine + offset,
+            CounterpartOwners = pd.CounterpartOwners.Select(m => m + offset).ToArray(),
+            PipeOwners = pd.PipeOwners.Select(m => m + offset).ToArray(),
+            SeedPart = pd.SeedPart is int sp ? sp + offset : null
+        },
+        VesselOrderClause oc => oc with
+        {
+            Machine = oc.Machine + offset,
+            SeedParts = oc.SeedParts is null ? null : oc.SeedParts.Select(sp => sp + offset).ToArray()
+        },
         _ => clause
     };
 
@@ -441,6 +468,23 @@ public static class VesselDualCheck
             Machine = MapIdx(f.Machine, map),
             CounterpartOwners = f.CounterpartOwners.Select(m => MapIdx(m, map)).ToArray(),
             PipeOwners = f.PipeOwners.Select(m => MapIdx(m, map)).ToArray()
+        },
+        VesselParcelAtClause pa => pa with
+        {
+            Machine = MapIdx(pa.Machine, map),
+            SeedPart = pa.SeedPart is int sp ? MapIdx(sp, map) : null
+        },
+        VesselParcelDeliveredClause pd => pd with
+        {
+            Machine = MapIdx(pd.Machine, map),
+            CounterpartOwners = pd.CounterpartOwners.Select(m => MapIdx(m, map)).ToArray(),
+            PipeOwners = pd.PipeOwners.Select(m => MapIdx(m, map)).ToArray(),
+            SeedPart = pd.SeedPart is int sp ? MapIdx(sp, map) : null
+        },
+        VesselOrderClause oc => oc with
+        {
+            Machine = MapIdx(oc.Machine, map),
+            SeedParts = oc.SeedParts is null ? null : oc.SeedParts.Select(sp => MapIdx(sp, map)).ToArray()
         },
         _ => clause
     };
@@ -455,11 +499,37 @@ public static class VesselDualCheck
             fa.Machine == fb.Machine
             && fa.Cell == fb.Cell
             && fa.Direction == fb.Direction
+            && fa.Kind == fb.Kind
             && fa.Window == fb.Window
             && fa.MinAccepted == fb.MinAccepted
             && fa.MaxAccepted == fb.MaxAccepted
             && fa.CounterpartOwners.OrderBy(x => x).SequenceEqual(fb.CounterpartOwners.OrderBy(x => x))
             && fa.PipeOwners.OrderBy(x => x).SequenceEqual(fb.PipeOwners.OrderBy(x => x)),
+        (VesselParcelAtClause pa, VesselParcelAtClause pb) =>
+            pa.Machine == pb.Machine
+            && pa.Cell == pb.Cell
+            && pa.ParcelId == pb.ParcelId
+            && pa.Window == pb.Window
+            && pa.Present == pb.Present
+            && pa.DepthFromHead == pb.DepthFromHead
+            && pa.Quantifier == pb.Quantifier,
+        (VesselParcelDeliveredClause da, VesselParcelDeliveredClause db) =>
+            da.Machine == db.Machine
+            && da.Cell == db.Cell
+            && da.ParcelId == db.ParcelId
+            && da.Direction == db.Direction
+            && da.Window == db.Window
+            && da.Expected == db.Expected
+            && da.RequireRetained == db.RequireRetained
+            && da.CounterpartOwners.OrderBy(x => x).SequenceEqual(db.CounterpartOwners.OrderBy(x => x))
+            && da.PipeOwners.OrderBy(x => x).SequenceEqual(db.PipeOwners.OrderBy(x => x)),
+        (VesselOrderClause oa, VesselOrderClause ob) =>
+            oa.Machine == ob.Machine
+            && oa.Cell == ob.Cell
+            && oa.Direction == ob.Direction
+            && oa.Window == ob.Window
+            && oa.ExactSequence == ob.ExactSequence
+            && oa.ExpectedParcelIds.SequenceEqual(ob.ExpectedParcelIds),
         _ => false
     };
 

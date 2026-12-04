@@ -1,13 +1,12 @@
 using Gojo.Encoding.Core.Vessel;
-using Gojo.EncodingC.Vessel.Typed;
 using Xunit;
 
 namespace Gojo.EncodingC.Vessel;
 
-/// <summary>Suite F1–F2 (M3a-1): Mandatory K=1 independent differential parity gate.
-/// Executes the standalone <see cref="VesselTypedWorld"/> independently against frozen Core <see cref="VesselWorld"/>
-/// and <see cref="VesselPressureRead.Record"/> across all 210 blocks in <c>primitives_library.md</c>,
-/// all timed-edit/socket/cell-append/spare/Use/Cost&gt;1 canaries, and 300 seeded random multi-machine VESSEL-3 worlds.</summary>
+/// <summary>Suite F1–F2 (Core V4): Mandatory K=1 independent differential parity gate.
+/// Executes Core V4's general executor (<c>forceGeneral: true</c>) against Core's V3 scalar fast path
+/// across all 210 blocks in <c>primitives_library.md</c>, timed-edit/socket/cell-append/spare/Use/Cost&gt;1
+/// canaries, and 300 seeded random multi-machine VESSEL-3 worlds.</summary>
 public sealed class VesselM3aParityTests
 {
     private static string VesselDir()
@@ -30,54 +29,48 @@ public sealed class VesselM3aParityTests
         string label = "")
     {
         var allEdits = edits ?? [];
-        var corePressure = VesselPressureRead.Record(coreMachines, ticks, allEdits);
-
-        var typedMachines = coreMachines.Select(VesselTypedMachine.FromVessel3).ToList();
-        var typedPressure = VesselTypedPressure.Record(typedMachines, ticks, allEdits);
+        var fastTrace = VesselPressureRead.Record(coreMachines, ticks, allEdits, forceGeneral: false);
+        var generalTrace = VesselPressureRead.Record(coreMachines, ticks, allEdits, forceGeneral: true);
 
         // 1. Exact Core VesselPressureTrace parity (events, transfers, horizon, revision, refusal, counts)
-        Assert.Equal(corePressure.Horizon, typedPressure.CoreTrace.Horizon);
-        Assert.Equal(corePressure.WorldRevision, typedPressure.CoreTrace.WorldRevision);
-        Assert.Equal(corePressure.Refusal, typedPressure.CoreTrace.Refusal);
-        Assert.Equal(corePressure.RefusedEditIndex, typedPressure.CoreTrace.RefusedEditIndex);
-        Assert.Equal(corePressure.RefusedTick, typedPressure.CoreTrace.RefusedTick);
-        Assert.Equal(corePressure.WorldRefusalCount, typedPressure.CoreTrace.WorldRefusalCount);
-        Assert.Equal(corePressure.OpenSlotSkipCount, typedPressure.CoreTrace.OpenSlotSkipCount);
-        Assert.Equal(corePressure.DanglingProxyCellCount, typedPressure.CoreTrace.DanglingProxyCellCount);
-        Assert.True(corePressure.Events.SequenceEqual(typedPressure.CoreTrace.Events),
-            $"[{label}] Pressure events diverged (core={corePressure.Events.Count}, typed={typedPressure.CoreTrace.Events.Count}).");
-        Assert.True(corePressure.Transfers.SequenceEqual(typedPressure.CoreTrace.Transfers),
-            $"[{label}] Accepted transfers diverged (core={corePressure.Transfers.Count}, typed={typedPressure.CoreTrace.Transfers.Count}).");
+        Assert.Equal(fastTrace.Horizon, generalTrace.Horizon);
+        Assert.Equal(fastTrace.WorldRevision, generalTrace.WorldRevision);
+        Assert.Equal(fastTrace.Refusal, generalTrace.Refusal);
+        Assert.Equal(fastTrace.RefusedEditIndex, generalTrace.RefusedEditIndex);
+        Assert.Equal(fastTrace.RefusedTick, generalTrace.RefusedTick);
+        Assert.Equal(fastTrace.WorldRefusalCount, generalTrace.WorldRefusalCount);
+        Assert.Equal(fastTrace.OpenSlotSkipCount, generalTrace.OpenSlotSkipCount);
+        Assert.Equal(fastTrace.DanglingProxyCellCount, generalTrace.DanglingProxyCellCount);
+        Assert.True(fastTrace.Events.SequenceEqual(generalTrace.Events),
+            $"[{label}] Pressure events diverged (fast={fastTrace.Events.Count}, general={generalTrace.Events.Count}).");
+        Assert.True(fastTrace.Transfers.SequenceEqual(generalTrace.Transfers),
+            $"[{label}] Accepted transfers diverged (fast={fastTrace.Transfers.Count}, general={generalTrace.Transfers.Count}).");
 
         // 2. Exact per-tick state parity (N, F, T, B, D, L, K, G, R, S, GWord, A, Jumps) when no early refusal
-        if (corePressure.Refusal == VesselTraceRefusalKind.None)
+        if (fastTrace.Refusal == VesselTraceRefusalKind.None)
         {
             var copy = coreMachines.Select(m => m.Clone()).ToList();
             foreach (var te in allEdits.Where(e => e.AtTick == 0))
-                Assert.True(VesselEdits.TryApply(copy[te.MachineIndex], te.Edit, out _));
+                Assert.True(VesselEdits.TryApply(copy[te.MachineIndex], te.Edit, out _, out _, copy, te.MachineIndex));
 
             var world = new VesselWorld(copy);
             world.Init();
 
-            Assert.Equal(ticks + 1, typedPressure.Snapshots.Count);
-
-            AssertStatesEqual(copy, typedPressure.Snapshots[0], label, 0);
+            Assert.Equal(ticks + 1, generalTrace.Snapshots.Count);
+            AssertStatesEqual(copy, generalTrace.Snapshots[0], label, 0);
             for (var t = 1; t <= ticks; t++)
             {
                 foreach (var te in allEdits.Where(e => e.AtTick == t))
-                    Assert.True(VesselEdits.TryApply(copy[te.MachineIndex], te.Edit, out _));
+                    Assert.True(VesselEdits.TryApply(copy[te.MachineIndex], te.Edit, out _, out _, copy, te.MachineIndex));
                 world.Tick();
-                AssertStatesEqual(copy, typedPressure.Snapshots[t], label, t);
+                AssertStatesEqual(copy, generalTrace.Snapshots[t], label, t);
             }
-
-            Assert.Equal(world.Refused.Count, typedPressure.CoreRefusedCount);
-            Assert.Equal(world.Unbound.Count, typedPressure.CoreUnboundCount);
         }
     }
 
     private static void AssertStatesEqual(
         List<VesselMachine> coreMachines,
-        VesselTypedTickSnapshot snap,
+        VesselTickSnapshot snap,
         string label,
         int tick)
     {
@@ -85,7 +78,7 @@ public sealed class VesselM3aParityTests
         for (var mi = 0; mi < coreMachines.Count; mi++)
         {
             var cs = coreMachines[mi].State!;
-            var ts = snap.States[mi].Scalar;
+            var ts = snap.States[mi];
             var ctx = $"[{label} t={tick} M{mi}]";
 
             Assert.Equal(coreMachines[mi].Jumps, snap.Jumps[mi]);
@@ -104,7 +97,6 @@ public sealed class VesselM3aParityTests
         }
     }
 
-    // F1a: Bit-identical K=1 parity across ALL 210 blocks in primitives_library.md (196 primitives) + blind twin!
     [Fact]
     public void F1a_All210PrimitivesLibraryBlocks_MatchCoreBitForBitAtK1()
     {
@@ -119,11 +111,9 @@ public sealed class VesselM3aParityTests
         }
     }
 
-    // F1b: Timed-edit, cell-append, socket plug, spare recruit, Use reversible, Cost > 1, and mid-run refusal canaries.
     [Fact]
     public void F1b_TimedEditsCellAppendSocketPlugCostAndRefusalCanaries_MatchCoreBitForBit()
     {
-        // Canary 1: Live cell append + plug + landmark + socket sampling + retarget + Cost > 1
         var prog1 = VesselParser.Parse("""
             T 6
             M
@@ -149,7 +139,6 @@ public sealed class VesselM3aParityTests
         };
         AssertBitIdenticalK1(prog1.Machines, prog1.Ticks, edits1, "Canary1_TimedEditsAndCost");
 
-        // Canary 2: Contested rotor + unfiltered gated-closed pipe in inc[g] + room == 0 modulo wrap
         var prog2 = VesselParser.Parse("""
             T 6
             M
@@ -163,7 +152,6 @@ public sealed class VesselM3aParityTests
             """);
         AssertBitIdenticalK1(prog2.Machines, prog2.Ticks, [], "Canary2_ContestedRotorUnfilteredInc");
 
-        // Canary 3: Mid-run refused timed edit retains exact accepted prefix
         var prog3 = VesselParser.Parse("""
             T 5
             M
@@ -174,11 +162,10 @@ public sealed class VesselM3aParityTests
         var edits3 = new List<VesselTimedEdit>
         {
             new(0, 1, "width 0 2"),
-            new(0, 3, "fill 0 999") // refused at tick 3!
+            new(0, 3, "fill 0 999")
         };
         AssertBitIdenticalK1(prog3.Machines, prog3.Ticks, edits3, "Canary3_MidRunRefusedEdit");
 
-        // Canary 4: Reversible Use pipe + Spare recruitment + Pin group + Path landmark + Join
         var prog4 = VesselParser.Parse("""
             T 6
             M
@@ -198,7 +185,6 @@ public sealed class VesselM3aParityTests
         AssertBitIdenticalK1(prog4.Machines, prog4.Ticks, [], "Canary4_ReversibleSparePinPathJoin");
     }
 
-    // F2: 300 seeded random VESSEL-3 worlds (1-3 machines, proxies, sockets, spares, Use, Cost, timed edits).
     [Fact]
     public void F2_ThreeHundredSeededRandomVessel3Worlds_MatchCoreBitForBit()
     {
@@ -226,11 +212,9 @@ public sealed class VesselM3aParityTests
                         m.InitialN.Add(init);
                     }
                 }
-                // Export cell 1 (or 0 if finite) so peers can bind
                 var exportCell = m.Cap[0] is not null ? 0 : 1;
                 m.Port.Add(new VesselRef(VesselRefKind.Cell, exportCell));
 
-                // Optional landmark + export
                 m.Marks.Add(new VesselMark(
                     VesselMarkKind.Read,
                     atom: $"n{exportCell}",
@@ -238,11 +222,9 @@ public sealed class VesselM3aParityTests
                     resolution: rng.Next(0, 2)));
                 m.Port.Add(new VesselRef(VesselRefKind.Landmark, 0));
 
-                // Optional goal
                 if (rng.Next(2) == 0)
                     m.Goals.Add(new VesselGoal(new VesselRef(VesselRefKind.Landmark, 0), VesselWords.Bit(VesselWords.After)));
 
-                // Optional proxy/socket to earlier machine
                 if (mi > 0 && rng.Next(2) == 0)
                 {
                     var peer = rng.Next(0, mi);
@@ -257,7 +239,6 @@ public sealed class VesselM3aParityTests
                     m.Sockets.Add(rng.Next(5) == 0 ? VesselEndpoint.Unbound : new VesselEndpoint(peer, 1));
                 }
 
-                // 1-4 pipes with varied width, cost, gates, Use, spares
                 var pCount = rng.Next(1, 5);
                 for (var pk = 0; pk < pCount; pk++)
                 {

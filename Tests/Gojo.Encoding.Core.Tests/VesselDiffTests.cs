@@ -467,40 +467,54 @@ public sealed class VesselDiffTests
     }
 
     [Fact]
-    public void CoreExisting16Files_RemainByteIdentical_AndNewCoreFilesContainNoFloatsOrMath()
+    public void CoreV4All21Files_AreSha256Locked_AndContainNoFloatsOrMath()
     {
         var expectedHashes = new Dictionary<string, string>
         {
-            ["VesselAssembly.cs"] = "819d0f8cb7fea12f3813d415b97e106780e5a5152b967ca5e03b26590bfbbbd9",
+            ["VesselAssembly.cs"] = "9a4c376d0a8e9f40c7b7aa46c0afb7069e67e19831d9d96ecf3233133256408f",
             ["VesselCandidates.cs"] = "87166b4f0c2679db3495c75f30d1103d80adff274f09714d28a14b207524a50c",
+            ["VesselCollapse.cs"] = "7dbc9a818026a547fdfb29a01518fdcdebd94b2110e5ff1fb88949f87cc6d3c5",
             ["VesselCompare.cs"] = "1e2e88a585da78e5860ca61dc064a72552e59284d41d3719a82c879fecb845dd",
-            ["VesselEdits.cs"] = "9af83add588b1202c8c51694bc94aa1d197cbb9c1bec1de5bdfd9f3ae8048035",
+            ["VesselDiff.cs"] = "3c02d80ff95bcb3a2e12230107e504ae19a0b430de659663ab00a45176b8c424",
+            ["VesselEdits.cs"] = "1e689de5e5701c661eee239c05d604febcd23d863182185739830a76296b977c",
             ["VesselExpectation.cs"] = "b81fe86f35f76d63558c609d898b95381a679d2e6f71124c986fdf7ba3cdf38c",
-            ["VesselModel.cs"] = "6dae773ce69c881d2b37a143c344485382406e8689a4bdb92f4944db0daf5abf",
+            ["VesselModel.cs"] = "74407630f832c2b909e1992f63710ba52267234a8dbf1262b3a31194a82292dc",
             ["VesselOperators.cs"] = "666d5d38a6d813c4a662637aa92a2cebf8f1322f4f3e4a2fedfa72bb6e3323dc",
             ["VesselOutcomeTable.cs"] = "88460645359b934f43a96964f9b6956cc3ebc5f7a656936eb0a75e66b8f5437a",
             ["VesselPartialIndex.cs"] = "b7d9b9d7848b792670f9e02d60cd3a88928e574e2ba676f85c0b640ef8ab89af",
             ["VesselPhase.cs"] = "182baf232cb2a8141a38ea093f1b3f6df94317d341ecff3a7591e19ed1cc6c91",
-            ["VesselProjection.cs"] = "49987a6522d649ac26fe41d68ba4a583fa0d0bcedcb442caf6747db42bc274e0",
+            ["VesselPressure.cs"] = "241a63511937e1df62f803bd30269c85c09ad1ac0d8e33fe3fe557441b278b77",
+            ["VesselProjection.cs"] = "912127d58f7135dc8170b6eea373f8555c3120c76659f8e8bbe844c860ecd0d8",
             ["VesselRefine.cs"] = "59164061f4bdefc4a49c8e123ed11245e6b3ee56c252634b0602bb982d8ffa88",
-            ["VesselRuntime.cs"] = "37d45d93d3ea972ef05b7d42cca63e6ebc14fe7d0cd74615057cb2a5768d1743",
-            ["VesselStitch.cs"] = "8d88f31f47a76ceef1f80226ff4359b599071dfe90d9b458714a3316160e8574",
-            ["VesselText.cs"] = "008eb75247ee56e1e11db7666202fc861acaaea6ff8b4f9eda36da0b4bb36d24",
+            ["VesselRuntime.cs"] = "1e1b4b2fe5089fbe0610468e13c0d7ab22f1abc4562a4e0ff0da457c44f03b0a",
+            ["VesselRuntimeV4.cs"] = "7f6e3fbbffd3f1b9b01a228f8a4fa2f4804556f81aa2a0b77221e2710d6437d3",
+            ["VesselStitch.cs"] = "79b397e336b3ab2a63ba57a42cc25696a837d425c5970171f916640e6c2f3ff4",
+            ["VesselText.cs"] = "ba5348b1d2fa7f0bfcbe0fa1c9bb808b90a1800b98a5ebcc96ad3a50b3568610",
+            ["VesselV4Types.cs"] = "403eef7617285eddc319c7944f936a3d586b4851bf9c2ae3b907072c12e1b64f",
             ["VesselWords.cs"] = "5065c30b0d040350e92b567d83c554e0e4cf0fc05e2b3df40c02fc9c8a3bc7f4"
         };
         var coreDir = Path.Combine(RepoRoot, "Gojo.Encoding", "Core", "Vessel");
+        var actualFiles = Directory.GetFiles(coreDir, "*.cs")
+            .Select(Path.GetFileName)
+            .OrderBy(n => n, StringComparer.Ordinal)
+            .ToArray();
+        Assert.Equal(expectedHashes.Keys.OrderBy(n => n, StringComparer.Ordinal).ToArray(), actualFiles);
+
         foreach (var (name, expected) in expectedHashes)
         {
             var actual = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(Path.Combine(coreDir, name))));
             Assert.Equal(expected, actual);
         }
 
-        var newFiles = new[]
+        var strictNoRefusalReadFiles = new[]
         {
             Path.Combine(coreDir, "VesselDiff.cs"),
-            Path.Combine(coreDir, "VesselPressure.cs")
+            Path.Combine(coreDir, "VesselPressure.cs"),
+            Path.Combine(coreDir, "VesselV4Types.cs"),
+            Path.Combine(coreDir, "VesselRuntimeV4.cs"),
+            Path.Combine(coreDir, "VesselCollapse.cs")
         };
-        foreach (var f in newFiles)
+        foreach (var f in strictNoRefusalReadFiles)
         {
             var text = File.ReadAllText(f);
             Assert.DoesNotContain("double", text);

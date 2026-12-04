@@ -65,10 +65,41 @@ public sealed record VesselGaloisRoundTripResult(
     bool ReInducedRecoversExtent,
     bool MeterExhausted);
 
-/// <summary>Readiness-factored reverse verb-role inducer (Fork G).
-/// Separates source stock unreadiness and partner receiver fullness from wrong structure, verifies source/outlet
-/// transfer co-reference on <see cref="VesselAcceptedTransfer"/>, keeps all tied minimal S/G contracts up to cap,
-/// and reports atom-language coarseness honestly instead of guessing.</summary>
+/// <summary>One labeled body trial for V4 typed/selectivity or behavioral discipline S/G induction.</summary>
+public sealed record VesselAtomTrial(
+    VesselMachine Body,
+    IReadOnlyList<int> BodyPortLanes,
+    bool Positive,
+    VesselPressureTrace? DrivenTrace = null,
+    VesselPressureTrace? ControlTrace = null);
+
+/// <summary>Detailed behavioral discipline atom extraction result with explicit meter-exhaustion and unsupported status.</summary>
+public sealed record VesselDisciplineExtractResult(
+    HashSet<VesselRoleAtom> Atoms,
+    bool MeterExhausted,
+    bool Unsupported);
+
+/// <summary>Learned V4 atom-set contract: required positive atoms (<see cref="Required"/>) and
+/// forbidden atoms (<see cref="Forbidden"/>). Forces <see cref="Consistent"/> to false if any trial
+/// hit meter exhaustion or was unsupported.</summary>
+public sealed record VesselAtomContract(
+    bool Consistent,
+    IReadOnlyList<VesselRoleAtom> Required,
+    IReadOnlyList<VesselRoleAtom> Forbidden,
+    bool MeterExhausted = false)
+{
+    public bool Matches(IReadOnlySet<VesselRoleAtom> bodyAtoms)
+    {
+        foreach (var req in Required)
+            if (!bodyAtoms.Contains(req)) return false;
+        foreach (var forb in Forbidden)
+            if (bodyAtoms.Contains(forb)) return false;
+        return true;
+    }
+}
+
+/// <summary>Readiness-factored reverse verb-role inducer (Fork G) plus unified V4 typed selectivity and
+/// behavioral discipline S/G induction. All dynamic probes route strictly through <see cref="VesselCertify.Path"/>.</summary>
 public static class VesselRoleInduction
 {
     public const int DefaultMaxContracts = 256;
@@ -640,5 +671,571 @@ public static class VesselRoleInduction
         }
 
         return false;
+    }
+
+    // ─── Unified V4 Typed Selectivity Induction (ReachKind, LeakKind, SharedRoomClog) ───
+
+    /// <summary>Extracts observed parametric typed role atoms from a V4 body's bound ports and optional
+    /// driven/control pressure witnesses (supports K = 1..MaxKinds).</summary>
+    public static HashSet<VesselRoleAtom> ExtractTypedAtoms(
+        VesselMachine body,
+        IReadOnlyList<int> bodyPortLanes,
+        VesselPressureTrace? drivenTrace = null,
+        VesselPressureTrace? controlTrace = null)
+    {
+        var atoms = new HashSet<VesselRoleAtom>();
+        var kCount = body.KindCount;
+        if (kCount < 1 || kCount > VesselLimits.MaxKinds)
+            return atoms;
+
+        var portCells = new int[bodyPortLanes.Count];
+        for (var pi = 0; pi < bodyPortLanes.Count; pi++)
+        {
+            var lane = bodyPortLanes[pi];
+            if (lane >= 0 && lane < body.Port.Count && body.Port[lane].Kind == VesselRefKind.Cell)
+                portCells[pi] = body.Port[lane].Index;
+            else
+                portCells[pi] = -1;
+        }
+
+        for (var fp = 0; fp < portCells.Length; fp++)
+        {
+            if (portCells[fp] < 0) continue;
+            for (var k = 0; k < kCount; k++)
+            {
+                var reachable = ReachableCellsForKind(body, portCells[fp], k);
+                for (var tp = 0; tp < portCells.Length; tp++)
+                {
+                    if (tp == fp || portCells[tp] < 0) continue;
+                    if (reachable.Contains(portCells[tp]))
+                        atoms.Add(new ReachKindAtom(fp, tp, k));
+                }
+
+                foreach (var rc in reachable)
+                {
+                    if (rc != portCells[fp] && body.Cap[rc] is null && !portCells.Contains(rc))
+                        atoms.Add(new LeakKindAtom(fp, k));
+                }
+            }
+        }
+
+        if (drivenTrace is not null)
+        {
+            var controlClogs = new HashSet<(int Om, int Oc, int Bk)>();
+            if (controlTrace is not null)
+            {
+                foreach (var cd in controlTrace.TypedDetails)
+                {
+                    if (cd.Kind == VesselTypedPressureKind.RoomTakenByOtherKind
+                        && cd.OwnerMachine is int com && cd.OwnerCell is int coc && cd.CompetingKindsMask is int ccm)
+                    {
+                        for (var k = 0; k < kCount; k++)
+                            if (((ccm >> k) & 1) != 0) controlClogs.Add((com, coc, k));
+                    }
+                }
+            }
+
+            foreach (var d in drivenTrace.TypedDetails)
+            {
+                if (d.Kind != VesselTypedPressureKind.RoomTakenByOtherKind
+                    || d.OwnerMachine != 0
+                    || d.OwnerCell is not int oc
+                    || d.CompetingKindsMask is not int compMask)
+                {
+                    continue;
+                }
+                for (var fp = 0; fp < portCells.Length; fp++)
+                {
+                    if (portCells[fp] < 0) continue;
+                    for (var tp = 0; tp < portCells.Length; tp++)
+                    {
+                        if (tp == fp || portCells[tp] < 0) continue;
+                        for (var pk = 0; pk < kCount; pk++)
+                        {
+                            var reachPk = ReachableCellsForKind(body, portCells[fp], pk);
+                            if (!reachPk.Contains(oc) || !reachPk.Contains(portCells[tp]))
+                                continue;
+                            for (var bk = 0; bk < kCount; bk++)
+                            {
+                                if (bk == pk || ((compMask >> bk) & 1) == 0)
+                                    continue;
+                                if (controlClogs.Contains((0, oc, bk)))
+                                    continue;
+                                var reachBk = ReachableCellsForKind(body, portCells[fp], bk);
+                                if (reachBk.Contains(oc) && !reachBk.Contains(portCells[tp]))
+                                    atoms.Add(new SharedRoomClogAtom(fp, tp, pk, bk));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return atoms;
+    }
+
+    /// <summary>Induces a consistent S+/S- conjunction over typed selectivity atoms.</summary>
+    public static VesselAtomContract InduceTyped(IReadOnlyList<VesselAtomTrial> trials)
+    {
+        var posSets = new List<HashSet<VesselRoleAtom>>();
+        var negSets = new List<HashSet<VesselRoleAtom>>();
+        var universe = new HashSet<VesselRoleAtom>();
+
+        foreach (var tr in trials)
+        {
+            var set = ExtractTypedAtoms(tr.Body, tr.BodyPortLanes, tr.DrivenTrace, tr.ControlTrace);
+            foreach (var a in set) universe.Add(a);
+            if (tr.Positive) posSets.Add(set);
+            else negSets.Add(set);
+        }
+
+        return BuildAtomContract(posSets, negSets, universe, meterExhausted: false);
+    }
+
+    // ─── Unified V4 Behavioral Discipline Discovery (OrderPreserving/Reversing, IdentityErasing, HeadBlocking) ───
+
+    public const int DefaultDisciplineProbeTicks = 10;
+
+    /// <summary>Convenience wrapper returning extracted behavioral discipline atoms via <see cref="VesselCertify.Path"/>.</summary>
+    public static HashSet<VesselRoleAtom> ExtractDisciplineAtoms(
+        VesselMachine body,
+        IReadOnlyList<int> bodyPortLanes,
+        int ticks = DefaultDisciplineProbeTicks,
+        IVesselReplayMeter? meter = null) =>
+        ExtractDisciplineAtomsWithStatus(body, bodyPortLanes, ticks, meter).Atoms;
+
+    /// <summary>Probes every ordered port pair <c>(inPort, outPort)</c> of <paramref name="body"/> strictly through
+    /// <see cref="VesselCertify.Path"/> to extract witnessed discipline atoms.</summary>
+    public static VesselDisciplineExtractResult ExtractDisciplineAtomsWithStatus(
+        VesselMachine body,
+        IReadOnlyList<int> bodyPortLanes,
+        int ticks = DefaultDisciplineProbeTicks,
+        IVesselReplayMeter? meter = null)
+    {
+        var atoms = new HashSet<VesselRoleAtom>();
+        var kCount = body.KindCount;
+        if (kCount < 1 || kCount > VesselLimits.MaxKinds || bodyPortLanes.Count == 0 || ticks < 1 || ticks > VesselCertify.MaxGoalTicks)
+            return new VesselDisciplineExtractResult(atoms, false, Unsupported: true);
+
+        var portCells = new int[bodyPortLanes.Count];
+        for (var pi = 0; pi < bodyPortLanes.Count; pi++)
+        {
+            var lane = bodyPortLanes[pi];
+            if (lane >= 0 && lane < body.Port.Count && body.Port[lane].Kind == VesselRefKind.Cell)
+                portCells[pi] = body.Port[lane].Index;
+            else
+                portCells[pi] = -1;
+        }
+
+        var pairs = new List<(int InIdx, int OutIdx)>();
+        if (bodyPortLanes.Count == 1)
+        {
+            if (portCells[0] >= 0) pairs.Add((0, 0));
+        }
+        else
+        {
+            for (var fp = 0; fp < portCells.Length; fp++)
+            {
+                if (portCells[fp] < 0) continue;
+                for (var tp = 0; tp < portCells.Length; tp++)
+                {
+                    if (tp == fp || portCells[tp] < 0) continue;
+                    pairs.Add((fp, tp));
+                }
+            }
+        }
+
+        var meterExhausted = false;
+        var anyUnsupported = false;
+        foreach (var (fp, tp) in pairs)
+        {
+            var orderOut = ProbeOrderPair(body, bodyPortLanes[fp], bodyPortLanes[tp], fp, tp, portCells[fp], portCells[tp], ticks, meter, atoms);
+            if (orderOut == ProbeOutcome.MeterExhausted)
+            {
+                meterExhausted = true;
+                break;
+            }
+            if (orderOut == ProbeOutcome.Unsupported)
+                anyUnsupported = true;
+
+            if (kCount >= 2)
+            {
+                for (var pk = 0; pk < kCount && !meterExhausted; pk++)
+                {
+                    for (var bk = 0; bk < kCount && !meterExhausted; bk++)
+                    {
+                        if (bk == pk) continue;
+                        var hbOut = ProbeHeadBlocking(body, bodyPortLanes[fp], bodyPortLanes[tp], fp, tp, portCells[fp], portCells[tp], pk, bk, ticks, meter, atoms);
+                        if (hbOut == ProbeOutcome.MeterExhausted)
+                            meterExhausted = true;
+                        else if (hbOut == ProbeOutcome.Unsupported)
+                            anyUnsupported = true;
+                    }
+                }
+            }
+        }
+
+        return new VesselDisciplineExtractResult(atoms, meterExhausted, Unsupported: anyUnsupported);
+    }
+
+    /// <summary>Induces a consistent S+/S- conjunction over behavioral discipline atoms.
+    /// Forces <c>Consistent = false</c> if any trial hits meter exhaustion or is unsupported.</summary>
+    public static VesselAtomContract InduceDiscipline(
+        IReadOnlyList<VesselAtomTrial> trials,
+        int ticks = DefaultDisciplineProbeTicks,
+        IVesselReplayMeter? meter = null)
+    {
+        var posSets = new List<HashSet<VesselRoleAtom>>();
+        var negSets = new List<HashSet<VesselRoleAtom>>();
+        var universe = new HashSet<VesselRoleAtom>();
+
+        foreach (var tr in trials)
+        {
+            var res = ExtractDisciplineAtomsWithStatus(tr.Body, tr.BodyPortLanes, ticks, meter);
+            if (res.MeterExhausted || res.Unsupported)
+                return new VesselAtomContract(false, [], [], MeterExhausted: res.MeterExhausted);
+            foreach (var a in res.Atoms) universe.Add(a);
+            if (tr.Positive) posSets.Add(res.Atoms);
+            else negSets.Add(res.Atoms);
+        }
+
+        return BuildAtomContract(posSets, negSets, universe, meterExhausted: false);
+    }
+
+    private static VesselAtomContract BuildAtomContract(
+        List<HashSet<VesselRoleAtom>> posSets,
+        List<HashSet<VesselRoleAtom>> negSets,
+        HashSet<VesselRoleAtom> universe,
+        bool meterExhausted)
+    {
+        if (posSets.Count == 0)
+            return new VesselAtomContract(false, [], [], meterExhausted);
+
+        var required = new List<VesselRoleAtom>();
+        foreach (var atom in universe)
+            if (posSets.All(s => s.Contains(atom)))
+                required.Add(atom);
+
+        var forbidden = new List<VesselRoleAtom>();
+        foreach (var atom in universe)
+            if (posSets.All(s => !s.Contains(atom)) && negSets.Any(s => s.Contains(atom)))
+                forbidden.Add(atom);
+
+        var contract = new VesselAtomContract(true, required, forbidden, meterExhausted);
+        var consistent = posSets.All(contract.Matches) && negSets.All(s => !contract.Matches(s));
+        return contract with { Consistent = consistent };
+    }
+
+    private static bool IsCleanPressureTrace(VesselPressureTrace trace) =>
+        trace.StructuralRefusals.Count == 0
+        && trace.Refusal == VesselTraceRefusalKind.None
+        && trace.WorldRefusalCount == 0
+        && !trace.QuantumWorkCapped;
+
+    private static (VesselPressureTrace? Trace, bool MeterExhausted) RunCertifiedProbe(
+        IReadOnlyList<VesselMachine> machines,
+        int ticks,
+        IReadOnlyList<VesselTimedEdit> probeEdits,
+        IVesselReplayMeter? meter)
+    {
+        var safeTicks = ticks > VesselCertify.MaxGoalTicks ? VesselCertify.MaxGoalTicks : ticks;
+        var dummyClause = new VesselCountClause(
+            new VesselLaneRef(1, new VesselRef(VesselRefKind.Cell, 1)),
+            new VesselTickWindow(0, safeTicks));
+        var goal = new VesselPhysicalGoal(safeTicks, [new VesselGoalCase(probeEdits, [], [dummyClause])]);
+        var cert = VesselCertify.Path(machines, VesselPath.Empty, goal, meter: meter);
+        if (cert.MeterExhausted)
+            return (null, true);
+        if (cert.Refusal != VesselTraceRefusalKind.None || cert.Pressures.Count == 0 || cert.Pressures[0] is not { } tr)
+            return (null, false);
+        return (IsCleanPressureTrace(tr) ? tr : null, false);
+    }
+
+    private enum ProbeOutcome
+    {
+        Ok,
+        MeterExhausted,
+        Unsupported
+    }
+
+    private static bool CoResideInBody(VesselPressureTrace tr, int tick, int p1, int p2)
+    {
+        if (tick < 0 || tick >= tr.Snapshots.Count) return false;
+        var parcels = tr.Snapshots[tick].States[0].Parcels;
+        if (parcels is null) return false;
+        bool has1 = false, has2 = false;
+        for (var c = 0; c < parcels.Length; c++)
+        {
+            foreach (var pr in parcels[c])
+            {
+                if (pr.Id == p1) has1 = true;
+                if (pr.Id == p2) has2 = true;
+            }
+        }
+        return has1 && has2;
+    }
+
+    private static ProbeOutcome ProbeOrderPair(
+        VesselMachine body,
+        int inLane,
+        int outLane,
+        int inPortIdx,
+        int outPortIdx,
+        int inCell,
+        int outCell,
+        int ticks,
+        IVesselReplayMeter? meter,
+        HashSet<VesselRoleAtom> atoms)
+    {
+        var kCount = body.KindCount;
+        var probeKind = -1;
+        var hops = -1;
+        for (var k = 0; k < kCount; k++)
+        {
+            var d = ShortestDistanceForKind(body, inCell, outCell, k);
+            if (d >= 0) { probeKind = k; hops = d; break; }
+        }
+        if (probeKind < 0) return ProbeOutcome.Ok;
+
+        var openTick = hops + 3;
+        if (openTick + 2 > VesselCertify.MaxGoalTicks)
+            return ProbeOutcome.Unsupported;
+
+        var mHeader = kCount >= 2 ? $"M #{kCount}" : "M";
+        var samePort = inLane == outLane;
+        var seedStr = kCount >= 2 ? $"[1#{probeKind},2#{probeKind}]" : "[1,2]";
+        var driverSrc = samePort
+            ? $"V 4\nT {ticks}\n{mHeader}\nC 4 F {seedStr}\nC 4 F []\nC ?\nP 0-2 1\nP~ 2-1 1\n"
+            : $"V 4\nT {ticks}\n{mHeader}\nC 4 F {seedStr}\nC 4 F []\nC ?\nC ?\nP 0-2 1\nP~ 3-1 1\n";
+
+        var driver = VesselParser.Parse(driverSrc).Machines[0];
+        var bindings = samePort
+            ? new List<VesselBinding> { new(1, VesselSlotKind.Proxy, 2, 0, inLane) }
+            : new List<VesselBinding>
+            {
+                new(1, VesselSlotKind.Proxy, 2, 0, inLane),
+                new(1, VesselSlotKind.Proxy, 3, 0, outLane)
+            };
+
+        var stitched = VesselStitch.StitchWithRebase([body.Clone(), driver], bindings);
+        if (stitched.Machines is null || stitched.Refusals.Count > 0 || stitched.OldToNewParcelIds is null)
+            return ProbeOutcome.Unsupported;
+
+        var driverMap = stitched.OldToNewParcelIds[1];
+        if (!driverMap.TryGetValue(1, out var id1) || !driverMap.TryGetValue(2, out var id2))
+            return ProbeOutcome.Unsupported;
+
+        var safeTicks = ticks > openTick + 4 ? ticks : openTick + 4;
+        if (safeTicks > VesselCertify.MaxGoalTicks) safeTicks = VesselCertify.MaxGoalTicks;
+
+        var edits = new List<VesselTimedEdit> { new(1, openTick, "recruit 1") };
+        var (trace, exhausted) = RunCertifiedProbe(stitched.Machines, safeTicks, edits, meter);
+        if (exhausted) return ProbeOutcome.MeterExhausted;
+        if (trace is null) return ProbeOutcome.Unsupported;
+
+        var entered1 = trace.UnitTransfers.Any(u => u.SrcParcelId == id1 && u.SrcOwnerMachine == 1 && u.DstOwnerMachine == 0);
+        var entered2 = trace.UnitTransfers.Any(u => u.SrcParcelId == id2 && u.SrcOwnerMachine == 1 && u.DstOwnerMachine == 0);
+        if (!entered1 || !entered2) return ProbeOutcome.Ok;
+
+        var arrivedAll = trace.UnitTransfers
+            .Where(u => u.DstOwnerMachine == 1 && u.DstOwnerCell == 1)
+            .OrderBy(u => u.Tick)
+            .ThenBy(u => u.ArrivalOrdinal)
+            .Select(u => u.DstParcelId)
+            .ToList();
+
+        var trackedArrived = arrivedAll.Where(id => id == id1 || id == id2).ToList();
+        if (trackedArrived.Count >= 2 && CoResideInBody(trace, openTick - 1, id1, id2))
+        {
+            if (trackedArrived[0] == id1 && trackedArrived[1] == id2)
+                atoms.Add(new OrderPreservingAtom(inPortIdx, outPortIdx));
+            else if (trackedArrived[0] == id2 && trackedArrived[1] == id1)
+                atoms.Add(new OrderReversingAtom(inPortIdx, outPortIdx));
+            return ProbeOutcome.Ok;
+        }
+
+        var erased1 = trace.UnitTransfers.Any(u => u.SrcParcelId == id1 && u.IdErased);
+        var erased2 = trace.UnitTransfers.Any(u => u.SrcParcelId == id2 && u.IdErased);
+        var drivenAnonCount = arrivedAll.Count(id => id == 0);
+        if (erased1 && erased2 && drivenAnonCount >= 2)
+        {
+            var bgEdits = new List<VesselTimedEdit>
+            {
+                new(1, 0, "cut 0"),
+                new(1, openTick, "recruit 1")
+            };
+            var (bgTrace, bgExhausted) = RunCertifiedProbe(stitched.Machines, safeTicks, bgEdits, meter);
+            if (bgExhausted) return ProbeOutcome.MeterExhausted;
+            if (bgTrace is null) return ProbeOutcome.Unsupported;
+            var bgAnonCount = bgTrace.UnitTransfers.Count(u => u.DstOwnerMachine == 1 && u.DstOwnerCell == 1 && u.DstParcelId == 0);
+            if (drivenAnonCount - bgAnonCount >= 2)
+                atoms.Add(new IdentityErasingAtom(inPortIdx, outPortIdx));
+        }
+
+        return ProbeOutcome.Ok;
+    }
+
+    private static ProbeOutcome ProbeHeadBlocking(
+        VesselMachine body,
+        int inLane,
+        int outLane,
+        int inPortIdx,
+        int outPortIdx,
+        int inCell,
+        int outCell,
+        int passK,
+        int blockK,
+        int ticks,
+        IVesselReplayMeter? meter,
+        HashSet<VesselRoleAtom> atoms)
+    {
+        var kCount = body.KindCount;
+        if (kCount < 2) return ProbeOutcome.Ok;
+
+        var reachPass = ReachableCellsForKind(body, inCell, passK);
+        if (!reachPass.Contains(outCell)) return ProbeOutcome.Ok;
+
+        var samePort = inLane == outLane;
+        string BuildDriverSrc(int firstKind, int secondKind) => samePort
+            ? $"V 4\nT {ticks}\nM #{kCount}\nC 4 F [1#{firstKind},2#{secondKind}]\nC 4 F []\nC ?\nP 0-2 1\nP~ 2-1 1\n"
+            : $"V 4\nT {ticks}\nM #{kCount}\nC 4 F [1#{firstKind},2#{secondKind}]\nC 4 F []\nC ?\nC ?\nP 0-2 1\nP 3-1 1\n";
+
+        var bindings = samePort
+            ? new List<VesselBinding> { new(1, VesselSlotKind.Proxy, 2, 0, inLane) }
+            : new List<VesselBinding>
+            {
+                new(1, VesselSlotKind.Proxy, 2, 0, inLane),
+                new(1, VesselSlotKind.Proxy, 3, 0, outLane)
+            };
+
+        var drivenDriver = VesselParser.Parse(BuildDriverSrc(blockK, passK)).Machines[0];
+        var passFirstDriver = VesselParser.Parse(BuildDriverSrc(passK, blockK)).Machines[0];
+
+        var stitchedDriven = VesselStitch.StitchWithRebase([body.Clone(), drivenDriver], bindings);
+        var stitchedCtrl = VesselStitch.StitchWithRebase([body.Clone(), passFirstDriver], bindings);
+        if (stitchedDriven.Machines is null || stitchedDriven.Refusals.Count > 0 || stitchedDriven.OldToNewParcelIds is null
+            || stitchedCtrl.Machines is null || stitchedCtrl.Refusals.Count > 0 || stitchedCtrl.OldToNewParcelIds is null)
+            return ProbeOutcome.Unsupported;
+
+        if (!stitchedDriven.OldToNewParcelIds[1].TryGetValue(1, out var drivenBlockId)) return ProbeOutcome.Unsupported;
+        if (!stitchedCtrl.OldToNewParcelIds[1].TryGetValue(1, out var ctrlPassId)) return ProbeOutcome.Unsupported;
+
+        var (drivenTrace, ex1) = RunCertifiedProbe(stitchedDriven.Machines, ticks, [], meter);
+        if (ex1) return ProbeOutcome.MeterExhausted;
+        var (ctrlTrace, ex2) = RunCertifiedProbe(stitchedCtrl.Machines, ticks, [], meter);
+        if (ex2) return ProbeOutcome.MeterExhausted;
+        if (drivenTrace is null || ctrlTrace is null) return ProbeOutcome.Unsupported;
+
+        if (!samePort)
+        {
+            var ctrlReachedOut = ctrlTrace.UnitTransfers.Any(u =>
+                u.DstOwnerMachine == 1 && u.DstOwnerCell == 1 && u.DstParcelId == ctrlPassId);
+            if (!ctrlReachedOut) return ProbeOutcome.Ok;
+        }
+
+        var ctrlTraversedBodyPipes = new HashSet<int>();
+        foreach (var u in ctrlTrace.UnitTransfers)
+        {
+            if (u.PipeMachine == 0 && u.SrcParcelId == ctrlPassId)
+                ctrlTraversedBodyPipes.Add(u.Pipe);
+        }
+
+        foreach (var dd in drivenTrace.IdentityDetails)
+        {
+            if (dd.Kind != VesselIdPressureKind.HeadBlocked
+                || dd.OwnerMachine != 0
+                || dd.Machine != 0
+                || dd.Pipe is not int pk
+                || dd.BlockingParcelId != drivenBlockId
+                || dd.BlockingKind != blockK)
+            {
+                continue;
+            }
+            if (!ctrlTraversedBodyPipes.Contains(pk)) continue;
+
+            if (pk >= 0 && pk < body.Pipes.Count)
+            {
+                var pmask = body.GetPipeMask(pk);
+                if (((pmask >> passK) & 1) != 0 && ((pmask >> blockK) & 1) == 0)
+                {
+                    atoms.Add(new HeadBlockingAtom(inPortIdx, outPortIdx, passK, blockK));
+                    return ProbeOutcome.Ok;
+                }
+            }
+        }
+
+        return ProbeOutcome.Ok;
+    }
+
+    private static HashSet<int> ReachableCellsForKind(VesselMachine body, int startCell, int kind)
+    {
+        var visited = new HashSet<int> { startCell };
+        var queue = new Queue<int>();
+        queue.Enqueue(startCell);
+
+        while (queue.Count > 0)
+        {
+            var cur = queue.Dequeue();
+            for (var pk = 0; pk < body.Pipes.Count; pk++)
+            {
+                var p = body.Pipes[pk];
+                if (!p.Active) continue;
+                var permanentlyShut = false;
+                foreach (var g in p.Gates)
+                {
+                    if (g.Ref.Kind == VesselRefKind.Landmark && g.Ref.Index >= 0 && g.Ref.Index < body.Marks.Count
+                        && body.Marks[g.Ref.Index].Kind == VesselMarkKind.Open
+                        && !VesselWords.Holds(body.Marks[g.Ref.Index].Support, g.Mask, g.Certain))
+                    {
+                        permanentlyShut = true;
+                        break;
+                    }
+                }
+                if (permanentlyShut) continue;
+                var mask = body.GetPipeMask(pk);
+                if (((mask >> kind) & 1) == 0) continue;
+
+                if ((p.Use is not null || !p.Neg) && p.A == cur && visited.Add(p.B))
+                    queue.Enqueue(p.B);
+                if ((p.Use is not null || p.Neg) && p.B == cur && visited.Add(p.A))
+                    queue.Enqueue(p.A);
+            }
+        }
+        return visited;
+    }
+
+    private static int ShortestDistanceForKind(VesselMachine body, int startCell, int targetCell, int kind)
+    {
+        if (startCell == targetCell) return 0;
+        var dist = new Dictionary<int, int> { [startCell] = 0 };
+        var q = new Queue<int>();
+        q.Enqueue(startCell);
+
+        while (q.Count > 0)
+        {
+            var cur = q.Dequeue();
+            var d = dist[cur];
+            for (var pk = 0; pk < body.Pipes.Count; pk++)
+            {
+                var p = body.Pipes[pk];
+                if (!p.Active) continue;
+                var mask = body.GetPipeMask(pk);
+                if (((mask >> kind) & 1) == 0) continue;
+
+                if ((p.Use is not null || !p.Neg) && p.A == cur && !dist.ContainsKey(p.B))
+                {
+                    if (p.B == targetCell) return d + 1;
+                    dist[p.B] = d + 1;
+                    q.Enqueue(p.B);
+                }
+                if ((p.Use is not null || p.Neg) && p.B == cur && !dist.ContainsKey(p.A))
+                {
+                    if (p.A == targetCell) return d + 1;
+                    dist[p.A] = d + 1;
+                    q.Enqueue(p.A);
+                }
+            }
+        }
+        return -1;
     }
 }

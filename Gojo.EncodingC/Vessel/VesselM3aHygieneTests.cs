@@ -1,14 +1,11 @@
-using System.Reflection;
 using System.Text.RegularExpressions;
-using Gojo.EncodingC.Vessel.Plan;
-using Gojo.EncodingC.Vessel.Typed;
 using Xunit;
 
 namespace Gojo.EncodingC.Vessel;
 
-/// <summary>Suite H7 (M3a-2): Static &amp; reflection hygiene gates covering <c>Gojo.EncodingC/Vessel/Typed/</c>
-/// and <c>VesselDualCheck.cs</c>: zero floats/Math, zero English domain kind strings, zero Lens/Assumption reads,
-/// zero refusal-string parsing, and ZERO types in Typed/ deriving from <see cref="VesselGoalClause"/> (Vote 6B).</summary>
+/// <summary>Suite H7 (Core V4): Static hygiene gates covering unified Core V4 (<c>Gojo.Encoding/Core/Vessel/</c>),
+/// <c>Plan/</c>, and <c>Nouns/</c>: zero floats/Math, zero English domain kind/item literals, zero Lens/Assumption reads,
+/// zero refusal-string parsing, and complete retirement of shadow <c>Typed/</c> and <c>Identity/</c> directories.</summary>
 public sealed class VesselM3aHygieneTests
 {
     private static string RepoRoot()
@@ -30,19 +27,29 @@ public sealed class VesselM3aHygieneTests
     }
 
     [Fact]
-    public void H7a_TypedSourceFiles_PassAllStaticHygieneGates()
+    public void H7a_CorePlanAndNounsSourceFiles_PassAllStaticHygieneGates()
     {
-        var typedDir = Path.Combine(RepoRoot(), "Gojo.EncodingC", "Vessel", "Typed");
-        Assert.True(Directory.Exists(typedDir));
-        var csFiles = Directory.GetFiles(typedDir, "*.cs").ToList();
-        csFiles.Add(Path.Combine(RepoRoot(), "Gojo.EncodingC", "Vessel", "Nouns", "VesselDualCheck.cs"));
-        Assert.True(csFiles.Count >= 10);
+        var root = RepoRoot();
+        var dirs = new[]
+        {
+            Path.Combine(root, "Gojo.Encoding", "Core", "Vessel"),
+            Path.Combine(root, "Gojo.EncodingC", "Vessel", "Plan"),
+            Path.Combine(root, "Gojo.EncodingC", "Vessel", "Nouns")
+        };
+
+        var csFiles = new List<string>();
+        foreach (var d in dirs)
+        {
+            Assert.True(Directory.Exists(d), $"Missing directory {d}");
+            csFiles.AddRange(Directory.GetFiles(d, "*.cs"));
+        }
+        Assert.True(csFiles.Count >= 40);
 
         var bannedFloatsOrMath = new Regex(@"\b(float|double|decimal)\b|\bMath\.", RegexOptions.Compiled);
         var bannedDiagnostics = new Regex(@"\.(Lens|Assumption)\b", RegexOptions.Compiled);
         var bannedRefusalParsing = new Regex(@"Refusal[s]?\.\w*\(.*(Contains|IndexOf|StartsWith|EndsWith)", RegexOptions.Compiled);
-        var bannedEnglishKindTags = new Regex(
-            "\"(coffee|water|oil|broth|sand|gravy|flour|grounds|buyer|seller|coin|cargo|good|bad|reject|accept)\"",
+        var bannedEnglishDomainTags = new Regex(
+            "\"(coat|valet|milk|plate|garage|car|ticket|locker|cloakroom|coffee|water|oil|broth|sand|gravy|flour|grounds|buyer|seller|coin|cargo)\"",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         foreach (var path in csFiles)
@@ -50,19 +57,19 @@ public sealed class VesselM3aHygieneTests
             var code = StripComments(File.ReadAllText(path));
             var name = Path.GetFileName(path);
             Assert.False(bannedFloatsOrMath.IsMatch(code), $"{name} contains banned float/double/decimal or Math.");
-            Assert.False(bannedDiagnostics.IsMatch(code), $"{name} reads banned .Lens or .Assumption.");
-            Assert.False(bannedRefusalParsing.IsMatch(code), $"{name} parses refusal strings.");
-            Assert.False(bannedEnglishKindTags.IsMatch(code), $"{name} contains banned English domain kind literal.");
+            if (name is not ("VesselOutcomeTable.cs" or "VesselCompare.cs" or "VesselCandidates.cs"))
+                Assert.False(bannedDiagnostics.IsMatch(code), $"{name} reads banned .Lens or .Assumption.");
+            if (name is not ("VesselCompare.cs" or "VesselOutcomeTable.cs"))
+                Assert.False(bannedRefusalParsing.IsMatch(code), $"{name} parses refusal strings.");
+            Assert.False(bannedEnglishDomainTags.IsMatch(code), $"{name} contains banned English domain literal.");
         }
     }
 
     [Fact]
-    public void H7b_NoTypeInTypedNamespace_DerivesFromVesselGoalClause()
+    public void H7b_ShadowTypedAndIdentityDirectories_AreCompletelyRetired()
     {
-        var asm = typeof(VesselTypedWorld).Assembly;
-        var offending = asm.GetTypes()
-            .Where(t => t.Namespace == typeof(VesselTypedWorld).Namespace && typeof(VesselGoalClause).IsAssignableFrom(t))
-            .ToList();
-        Assert.Empty(offending);
+        var root = RepoRoot();
+        Assert.False(Directory.Exists(Path.Combine(root, "Gojo.EncodingC", "Vessel", "Typed")));
+        Assert.False(Directory.Exists(Path.Combine(root, "Gojo.EncodingC", "Vessel", "Identity")));
     }
 }

@@ -23,29 +23,73 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
         VesselPhysicalGoal goal)
     {
         var anchors = new List<VesselAnchor>();
-        var seen = new HashSet<(VesselAnchorKind, int, int?, int?, int?, int?)>();
+        var seen = new HashSet<(VesselAnchorKind, int, int?, int?, int?, int?, int?, int?, int?)>();
 
         void Add(VesselAnchor a)
         {
-            var key = (a.Kind, a.Machine, a.Cell, a.Pipe, a.WantMask, a.FirstFailTick);
+            var key = (a.Kind, a.Machine, a.Cell, a.Pipe, a.WantMask, a.FirstFailTick, a.KindIndex, a.ParcelId, a.ClauseIndex);
             if (seen.Add(key))
                 anchors.Add(a);
         }
 
+        var unmetCases = new HashSet<int>();
+        for (var ti = 0; ti < cert.Goal.Terms.Count; ti++)
+            if (cert.Goal.Terms[ti].Status == VesselTermStatus.Unmet)
+                unmetCases.Add(cert.Goal.Terms[ti].CaseIndex);
+
         for (var ti = 0; ti < cert.Goal.Terms.Count; ti++)
         {
             var td = cert.Goal.Terms[ti];
-            if (td.Status == VesselTermStatus.Met)
+            var isUnmetOrPending = td.Status != VesselTermStatus.Met;
+            var isBuriedCandidateInUnmetCase = !isUnmetOrPending && unmetCases.Contains(td.CaseIndex);
+            if (!isUnmetOrPending && !isBuriedCandidateInUnmetCase)
                 continue;
             var gc = goal.Cases[td.CaseIndex];
             var clause = gc.Clauses[td.ClauseIndex];
             var pressure = td.CaseIndex < cert.Pressures.Count ? cert.Pressures[td.CaseIndex] : null;
+
+            if (isBuriedCandidateInUnmetCase)
+            {
+                if (clause is VesselParcelAtClause { Present: true } bpa)
+                    Add(new VesselAnchor(VesselAnchorKind.BuriedParcel, bpa.Machine, bpa.Cell, null, td.FirstFailTick, null, [], [], td.CaseIndex, ParcelId: bpa.ParcelId, ClauseIndex: td.ClauseIndex));
+                else if (clause is VesselParcelDeliveredClause { Expected: true } bpd)
+                    Add(new VesselAnchor(VesselAnchorKind.BuriedParcel, bpd.Machine, bpd.Cell, null, td.FirstFailTick, null, bpd.CounterpartOwners, bpd.PipeOwners, td.CaseIndex, ParcelId: bpd.ParcelId, ClauseIndex: td.ClauseIndex));
+                continue;
+            }
+
+            // Surface V4 typed RoomTakenByOtherKind and identity HeadBlocked anchors directly from pressure details
+            if (pressure is not null && td.Status == VesselTermStatus.Unmet)
+            {
+                foreach (var detail in pressure.TypedDetails)
+                {
+                    if (detail.Kind == VesselTypedPressureKind.RoomTakenByOtherKind
+                        && detail.OwnerMachine is int om && detail.OwnerCell is int oc && detail.CompetingKindsMask is int compMask)
+                    {
+                        Add(new VesselAnchor(VesselAnchorKind.TypedRoomBlocked, om, oc, null, detail.Tick, compMask, [], [], td.CaseIndex, ClauseIndex: td.ClauseIndex));
+                    }
+                }
+                foreach (var idet in pressure.IdentityDetails)
+                {
+                    if (idet.Kind == VesselIdPressureKind.HeadBlocked
+                        && idet.OwnerMachine is int om && idet.OwnerCell is int oc && idet.BlockingKind is int bk)
+                    {
+                        Add(new VesselAnchor(VesselAnchorKind.HeadBlocked, om, oc, null, idet.Tick, null, [], [], td.CaseIndex, KindIndex: bk, ParcelId: idet.BlockingParcelId, ClauseIndex: td.ClauseIndex));
+                    }
+                }
+            }
 
             switch (clause)
             {
                 case VesselCountClause cc:
                 {
                     var (ownerM, ownerC) = ResolveCellOwner(postZeroMachines, cc.Lane.Machine, cc.Lane.Ref.Index);
+                    if (cc.Lane.Kind is int laneKind)
+                    {
+                        if (cc.Max is int cmx && td.ObservedAmount is int obs && obs > cmx)
+                            Add(new VesselAnchor(VesselAnchorKind.TypedContamination, cc.Lane.Machine, cc.Lane.Ref.Index, null, td.FirstFailTick, null, [], [], td.CaseIndex, KindIndex: laneKind, ClauseIndex: td.ClauseIndex));
+                        else if (cc.Min is int cmn && (td.ObservedAmount is null || td.ObservedAmount.Value < cmn))
+                            Add(new VesselAnchor(VesselAnchorKind.TypedDelivery, cc.Lane.Machine, cc.Lane.Ref.Index, null, td.FirstFailTick, null, [], [], td.CaseIndex, KindIndex: laneKind, ClauseIndex: td.ClauseIndex));
+                    }
                     if (td.GapDirection == VesselWords.Bit(VesselWords.After))
                     {
                         Add(new VesselAnchor(VesselAnchorKind.CellInflow, ownerM, ownerC, null, td.FirstFailTick, null, [], [], td.CaseIndex));
@@ -70,6 +114,13 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
 
                 case VesselFlowTerm ft:
                 {
+                    if (ft.Kind is int ftKind)
+                    {
+                        if (ft.MaxAccepted is int mx && td.ObservedAmount is int obs && obs > mx)
+                            Add(new VesselAnchor(VesselAnchorKind.TypedContamination, ft.Machine, ft.Cell, null, td.FirstFailTick, null, ft.CounterpartOwners, ft.PipeOwners, td.CaseIndex, KindIndex: ftKind, ClauseIndex: td.ClauseIndex));
+                        else if (td.ObservedAmount is null || td.ObservedAmount.Value < ft.MinAccepted)
+                            Add(new VesselAnchor(VesselAnchorKind.TypedDelivery, ft.Machine, ft.Cell, null, td.FirstFailTick, null, ft.CounterpartOwners, ft.PipeOwners, td.CaseIndex, KindIndex: ftKind, ClauseIndex: td.ClauseIndex));
+                    }
                     var isInto = ft.Direction == VesselWords.Bit(VesselWords.After);
                     var needMore = td.GapDirection == VesselWords.Bit(VesselWords.After);
                     if (needMore)
@@ -109,6 +160,20 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
                             }
                         }
                     }
+                    break;
+                }
+
+                case VesselParcelAtClause pa:
+                {
+                    if (pa.Present)
+                        Add(new VesselAnchor(VesselAnchorKind.BuriedParcel, pa.Machine, pa.Cell, null, td.FirstFailTick, null, [], [], td.CaseIndex, ParcelId: pa.ParcelId, ClauseIndex: td.ClauseIndex));
+                    break;
+                }
+
+                case VesselParcelDeliveredClause pd:
+                {
+                    if (pd.Expected)
+                        Add(new VesselAnchor(VesselAnchorKind.BuriedParcel, pd.Machine, pd.Cell, null, td.FirstFailTick, null, pd.CounterpartOwners, pd.PipeOwners, td.CaseIndex, ParcelId: pd.ParcelId, ClauseIndex: td.ClauseIndex));
                     break;
                 }
 
@@ -333,6 +398,26 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
             case VesselAnchorKind.OpenSlot:
                 EmitOpenSlot(postZeroMachines, anchor, regime, liveTicks, Emit);
                 break;
+
+            case VesselAnchorKind.TypedRoomBlocked:
+                EmitTypedRoomBlocked(postZeroMachines, anchor, regime, Emit);
+                break;
+
+            case VesselAnchorKind.TypedContamination:
+                EmitTypedContamination(postZeroMachines, anchor, currentCert, regime, Emit);
+                break;
+
+            case VesselAnchorKind.TypedDelivery:
+                EmitTypedDelivery(postZeroMachines, anchor, regime, Emit);
+                break;
+
+            case VesselAnchorKind.HeadBlocked:
+                EmitHeadBlocked(postZeroMachines, anchor, goal, regime, Emit);
+                break;
+
+            case VesselAnchorKind.BuriedParcel:
+                EmitBuriedParcel(postZeroMachines, anchor, currentCert, goal, regime, Emit);
+                break;
         }
 
         return results;
@@ -390,7 +475,7 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
                 emit(new VesselSkeletonBinding("S1:recruit@0", VesselEditClass.Actuate, [new VesselTimedEdit(anchor.Machine, 0, $"recruit {pk}")]));
             }
         }
-        if (regime == VesselRegime.Repair && p.Gates.Count > 0)
+        if (regime != VesselRegime.Live && p.Gates.Count > 0)
         {
             emit(new VesselSkeletonBinding("S8:ungate", VesselEditClass.Rewire, [new VesselTimedEdit(anchor.Machine, 0, $"ungate {pk}")]));
         }
@@ -425,9 +510,9 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
             }
         }
 
-        // In Repair mode, if a pipe must be prevented from pulling directly from a peer cell,
+        // In Repair/Staged mode, if a pipe must be prevented from pulling directly from a peer cell,
         // retargeting it to another exported cell on the same peer (e.g. a newly created handoff cell) is also admissible!
-        if (regime == VesselRegime.Repair && p.Active)
+        if (regime != VesselRegime.Live && p.Active)
         {
             var (srcOwnerM, srcOwnerC) = ResolveCellOwner(machines, anchor.Machine, p.A);
             if (srcOwnerM != anchor.Machine)
@@ -455,7 +540,7 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
         Action<VesselSkeletonBinding?> emit,
         IVesselReplayMeter? meter)
     {
-        if (regime != VesselRegime.Repair || anchor.Pipe is not int pk)
+        if (regime == VesselRegime.Live || anchor.Pipe is not int pk)
             return;
         if (anchor.Machine < 0 || anchor.Machine >= machines.Count)
             return;
@@ -572,7 +657,7 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
                         emit(new VesselSkeletonBinding("S1:recruit-in@0", VesselEditClass.Actuate, [new VesselTimedEdit(mi, 0, $"recruit {k}")]));
                     }
                 }
-                else if (regime == VesselRegime.Repair && p.Gates.Count > 0)
+                else if (regime != VesselRegime.Live && p.Gates.Count > 0)
                 {
                     emit(new VesselSkeletonBinding("S8:ungate-in", VesselEditClass.Rewire, [new VesselTimedEdit(mi, 0, $"ungate {k}")]));
                 }
@@ -603,7 +688,7 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
             }
         }
 
-        if (regime != VesselRegime.Repair)
+        if (regime == VesselRegime.Live)
             return;
 
         // 3. Repair: add a local pipe into targetCell (or into a proxy of targetCell on a peer machine, e.g. Giving -> Lending return pipe!)
@@ -687,7 +772,7 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
                         emit(new VesselSkeletonBinding("S1:recruit-out@0", VesselEditClass.Actuate, [new VesselTimedEdit(mi, 0, $"recruit {k}")]));
                     }
                 }
-                else if (regime == VesselRegime.Repair && p.Gates.Count > 0)
+                else if (regime != VesselRegime.Live && p.Gates.Count > 0)
                 {
                     emit(new VesselSkeletonBinding("S8:ungate-out", VesselEditClass.Rewire, [new VesselTimedEdit(mi, 0, $"ungate {k}")]));
                 }
@@ -715,7 +800,7 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
             }
         }
 
-        if (regime != VesselRegime.Repair)
+        if (regime == VesselRegime.Live)
             return;
 
         // 3. Repair: add a local drain pipe from srcCell to an existing free cell / exterior on anchor.Machine
@@ -778,10 +863,10 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
             }
         }
 
-        if (regime != VesselRegime.Repair)
+        if (regime == VesselRegime.Live)
             return;
 
-        // Repair: route a pipe from an allowed supplier/pipe-owner machine into anchor.Machine (existing or fresh receipt cell!)
+        // Repair/Staged: route a pipe from an allowed supplier/pipe-owner machine into anchor.Machine (existing or fresh receipt cell!)
         var pr = anchor.CaseIndex < cert.Pressures.Count ? cert.Pressures[anchor.CaseIndex] : null;
         var supplierMachines = anchor.CounterpartOwners.Count > 0
             ? anchor.CounterpartOwners
@@ -860,7 +945,7 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
         VesselRegime regime,
         Action<VesselSkeletonBinding?> emit)
     {
-        if (regime != VesselRegime.Repair || anchor.Cell is not int srcCell)
+        if (regime == VesselRegime.Live || anchor.Cell is not int srcCell)
             return;
 
         // Require an active pipe owned by PipeOwners (typically anchor.Machine) draining (anchor.Machine, srcCell)
@@ -944,6 +1029,498 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
         }
     }
 
+    private const int MaxBuriedDepth = 4;
+    private const int MaxStagingCells = 3;
+
+    private static void EmitTypedRoomBlocked(
+        IReadOnlyList<VesselMachine> machines,
+        VesselAnchor anchor,
+        VesselRegime regime,
+        Action<VesselSkeletonBinding?> emit)
+    {
+        if (regime == VesselRegime.Live || anchor.Cell is not int oc || anchor.WantMask is not int compMask)
+            return;
+        var om = anchor.Machine;
+        if (om < 0 || om >= machines.Count)
+            return;
+        var m = machines[om];
+        // (1a) Recruit any existing spare pipe draining a competing kind out of oc
+        for (var pk = 0; pk < m.Pipes.Count; pk++)
+        {
+            var p = m.Pipes[pk];
+            if (p.Spare && !p.Active && p.A == oc && (m.GetPipeMask(pk) & compMask) != 0)
+                emit(new VesselSkeletonBinding("S1:recruit-typed-drain", VesselEditClass.Actuate, [new VesselTimedEdit(om, 0, $"recruit {pk}")]));
+        }
+        // (1b) Add a selective #j drain pipe from oc to an existing exterior '*' (preferred) or sink cell on om
+        for (var jk = 0; jk < m.KindCount; jk++)
+        {
+            if (((compMask >> jk) & 1) == 0)
+                continue;
+            for (var pass = 0; pass < 2; pass++)
+            {
+                for (var sink = 0; sink < m.Cap.Count; sink++)
+                {
+                    if (sink == oc || m.Proxy.ContainsKey(sink))
+                        continue;
+                    var isExt = m.Cap[sink] is null;
+                    if (pass == 0 && isExt)
+                        emit(new VesselSkeletonBinding("S4:add-typed-drain-ext", VesselEditClass.Rewire, [new VesselTimedEdit(om, 0, $"add {oc}-{sink} 1 #{jk}")]));
+                    else if (pass == 1 && !isExt && m.InitialN[sink] < m.Cap[sink]!.Value)
+                        emit(new VesselSkeletonBinding("S4:add-typed-drain", VesselEditClass.Rewire, [new VesselTimedEdit(om, 0, $"add {oc}-{sink} 1 #{jk}")]));
+                }
+            }
+        }
+    }
+
+    private static void EmitTypedContamination(
+        IReadOnlyList<VesselMachine> machines,
+        VesselAnchor anchor,
+        VesselPathCertificate cert,
+        VesselRegime regime,
+        Action<VesselSkeletonBinding?> emit)
+    {
+        if (regime == VesselRegime.Live || anchor.KindIndex is not int badKind)
+            return;
+        var trace = anchor.CaseIndex < cert.Pressures.Count ? cert.Pressures[anchor.CaseIndex] : null;
+        if (trace is null)
+            return;
+
+        // Resolve target if anchor points to a proxy cell
+        var targetMachine = anchor.Machine;
+        var targetCell = anchor.Cell;
+        var resolvedBadKind = badKind;
+        if (targetCell is int tcCell && targetMachine >= 0 && targetMachine < machines.Count
+            && machines[targetMachine].Proxy.TryGetValue(tcCell, out var ep) && !ep.Formal
+            && ep.Peer >= 0 && ep.Peer < machines.Count && ep.Lane >= 0 && ep.Lane < machines[ep.Peer].Port.Count
+            && machines[ep.Peer].Port[ep.Lane].Kind == VesselRefKind.Cell)
+        {
+            if (machines[targetMachine].ProxyKindMaps.TryGetValue(tcCell, out var km) && resolvedBadKind >= 0 && resolvedBadKind < km.Length)
+                resolvedBadKind = km[resolvedBadKind];
+            targetMachine = ep.Peer;
+            targetCell = machines[ep.Peer].Port[ep.Lane].Index;
+        }
+
+        foreach (var tr in trace.TypedTransfers)
+        {
+            if (tr.DstOwnerMachine != targetMachine || tr.DstLocalKind != resolvedBadKind)
+                continue;
+            if (targetCell is int tc && tr.DstOwnerCell != tc)
+                continue;
+
+            var pm = tr.PipeMachine;
+            var pk = tr.Pipe;
+            if (pm < 0 || pm >= machines.Count || pk < 0 || pk >= machines[pm].Pipes.Count)
+                continue;
+
+            var m = machines[pm];
+            var localDstCell = tr.SignedFlow >= 0 ? m.Pipes[pk].B : m.Pipes[pk].A;
+            var pipeLocalBadK = ResolvePipeLocalKindForDst(m, localDstCell, resolvedBadKind);
+            if (pipeLocalBadK < 0 || pipeLocalBadK >= m.KindCount)
+                continue;
+
+            var curMask = m.GetPipeMask(pk);
+            var narrowed = curMask & ~(1 << pipeLocalBadK);
+            if (narrowed != 0 && narrowed != curMask)
+                emit(new VesselSkeletonBinding("S11:mask-narrow", VesselEditClass.Rewire, [new VesselTimedEdit(pm, 0, $"mask {pk} {VesselText.FormatMask(narrowed, m.KindCount)}")]));
+
+            for (var jk = 0; jk < m.KindCount; jk++)
+            {
+                if (jk != pipeLocalBadK && ((curMask >> jk) & 1) != 0)
+                    emit(new VesselSkeletonBinding("S11:mask-single", VesselEditClass.Rewire, [new VesselTimedEdit(pm, 0, $"mask {pk} #{jk}")]));
+            }
+
+            var srcCell = m.Pipes[pk].A;
+            for (var opk = 0; opk < m.Pipes.Count; opk++)
+            {
+                if (opk == pk) continue;
+                var op = m.Pipes[opk];
+                if (op.A == srcCell)
+                {
+                    if (op.Spare && !op.Active)
+                        emit(new VesselSkeletonBinding("S1:recruit-diverter", VesselEditClass.Actuate, [new VesselTimedEdit(pm, 0, $"recruit {opk}")]));
+                    if (m.GetPipeMask(opk) != (1 << pipeLocalBadK))
+                        emit(new VesselSkeletonBinding("S11:mask-diverter", VesselEditClass.Rewire, [new VesselTimedEdit(pm, 0, $"mask {opk} #{pipeLocalBadK}")]));
+                }
+            }
+        }
+    }
+
+    private static void EmitTypedDelivery(
+        IReadOnlyList<VesselMachine> machines,
+        VesselAnchor anchor,
+        VesselRegime regime,
+        Action<VesselSkeletonBinding?> emit)
+    {
+        if (regime == VesselRegime.Live || anchor.KindIndex is not int wantKind)
+            return;
+        var targetMachine = anchor.Machine;
+        var targetCell = anchor.Cell;
+        var resolvedWant = wantKind;
+        if (targetMachine < 0 || targetMachine >= machines.Count)
+            return;
+        if (targetCell is int tcCell && machines[targetMachine].Proxy.TryGetValue(tcCell, out var ep) && !ep.Formal
+            && ep.Peer >= 0 && ep.Peer < machines.Count && ep.Lane >= 0 && ep.Lane < machines[ep.Peer].Port.Count
+            && machines[ep.Peer].Port[ep.Lane].Kind == VesselRefKind.Cell)
+        {
+            if (machines[targetMachine].ProxyKindMaps.TryGetValue(tcCell, out var km) && resolvedWant >= 0 && resolvedWant < km.Length)
+                resolvedWant = km[resolvedWant];
+            targetMachine = ep.Peer;
+            targetCell = machines[ep.Peer].Port[ep.Lane].Index;
+        }
+
+        for (var mi = 0; mi < machines.Count; mi++)
+        {
+            var m = machines[mi];
+            for (var pk = 0; pk < m.Pipes.Count; pk++)
+            {
+                var p = m.Pipes[pk];
+                var matches = false;
+                var pipeLocalWant = resolvedWant;
+                if (mi == targetMachine && !m.Proxy.ContainsKey(p.B))
+                {
+                    matches = targetCell is null || p.B == targetCell.Value;
+                }
+                else if (m.Proxy.TryGetValue(p.B, out var pep) && !pep.Formal && pep.Peer == targetMachine)
+                {
+                    var peer = machines[targetMachine];
+                    if (pep.Lane >= 0 && pep.Lane < peer.Port.Count && peer.Port[pep.Lane].Kind == VesselRefKind.Cell
+                        && (targetCell is null || peer.Port[pep.Lane].Index == targetCell.Value))
+                    {
+                        matches = true;
+                        pipeLocalWant = ResolvePipeLocalKindForDst(m, p.B, resolvedWant);
+                    }
+                }
+                if (!matches || pipeLocalWant < 0 || pipeLocalWant >= m.KindCount)
+                    continue;
+                if (p.Spare && !p.Active)
+                    emit(new VesselSkeletonBinding("S1:recruit-typed", VesselEditClass.Actuate, [new VesselTimedEdit(mi, 0, $"recruit {pk}")]));
+                if (m.GetPipeMask(pk) != (1 << pipeLocalWant))
+                    emit(new VesselSkeletonBinding("S11:mask-typed", VesselEditClass.Rewire, [new VesselTimedEdit(mi, 0, $"mask {pk} #{pipeLocalWant}")]));
+            }
+        }
+    }
+
+    private static int ResolvePipeLocalKindForDst(VesselMachine pipeMachine, int localDstCell, int dstOwnerKind)
+    {
+        if (!pipeMachine.Proxy.ContainsKey(localDstCell))
+            return dstOwnerKind;
+        if (!pipeMachine.ProxyKindMaps.TryGetValue(localDstCell, out var map))
+            return dstOwnerKind;
+        for (var pk = 0; pk < map.Length; pk++)
+            if (map[pk] == dstOwnerKind) return pk;
+        return -1;
+    }
+
+    private static void EmitHeadBlocked(
+        IReadOnlyList<VesselMachine> machines,
+        VesselAnchor anchor,
+        VesselPhysicalGoal goal,
+        VesselRegime regime,
+        Action<VesselSkeletonBinding?> emit)
+    {
+        if (regime == VesselRegime.Live || anchor.Cell is not int oc || anchor.KindIndex is not int bk)
+            return;
+        var om = anchor.Machine;
+        if (om < 0 || om >= machines.Count)
+            return;
+
+        var protectedIds = CollectProtectedParcelIds(goal);
+        var blockerProtected = anchor.ParcelId is int bp && protectedIds.Contains(bp);
+        var m = machines[om];
+
+        for (var pk = 0; pk < m.Pipes.Count; pk++)
+        {
+            var p = m.Pipes[pk];
+            if (p.Spare && !p.Active && p.A == oc && ((m.GetPipeMask(pk) >> bk) & 1) != 0)
+            {
+                if (blockerProtected && !IsIdentityPreservingCell(m, p.B)) continue;
+                emit(new VesselSkeletonBinding("S1:recruit-unblock-head", VesselEditClass.Actuate, [new VesselTimedEdit(om, 0, $"recruit {pk}")]));
+            }
+        }
+
+        int? targetCell = null;
+        if (anchor.CaseIndex < goal.Cases.Count && anchor.ClauseIndex is int ci && ci >= 0 && ci < goal.Cases[anchor.CaseIndex].Clauses.Count)
+            targetCell = ExtractTargetCell(goal.Cases[anchor.CaseIndex].Clauses[ci], om);
+
+        foreach (var stage in FindStagingCells(m, oc, targetCell, requiredRoom: 1, requireNonErasing: blockerProtected))
+            emit(new VesselSkeletonBinding("S4:add-unblock-head", VesselEditClass.Rewire, [new VesselTimedEdit(om, 0, $"add {oc}-{stage} 1 #{bk}")]));
+    }
+
+    private static void EmitBuriedParcel(
+        IReadOnlyList<VesselMachine> machines,
+        VesselAnchor anchor,
+        VesselPathCertificate cert,
+        VesselPhysicalGoal goal,
+        VesselRegime regime,
+        Action<VesselSkeletonBinding?> emit)
+    {
+        if (regime == VesselRegime.Repair || anchor.ParcelId is not int tid)
+            return;
+        if (anchor.CaseIndex < 0 || anchor.CaseIndex >= cert.Pressures.Count || anchor.CaseIndex >= goal.Cases.Count)
+            return;
+        var trace = cert.Pressures[anchor.CaseIndex];
+        if (trace is null || trace.Snapshots.Count == 0)
+            return;
+        var tmIdx = anchor.Machine;
+        if (tmIdx < 0 || tmIdx >= machines.Count)
+            return;
+
+        var loc = LocateEarliestBuried(trace, tid);
+        if (loc is not { Depth: >= 1 and <= MaxBuriedDepth } buried)
+            return;
+
+        var om = buried.Machine;
+        var oc = buried.Cell;
+        var depth = buried.Depth;
+        var stageTick = regime == VesselRegime.Live && buried.AtTick == 0 ? 1 : buried.AtTick;
+        var switchTick = (stageTick == 0 ? 1 : stageTick) + depth;
+        if (switchTick > goal.Ticks)
+            return;
+
+        var m = machines[om];
+        var protectedIds = CollectProtectedParcelIds(goal);
+        var blockersProtected = buried.BlockerIds.Any(id => id > 0 && protectedIds.Contains(id));
+
+        var snapTick = stageTick < trace.Snapshots.Count ? stageTick : 0;
+        var localDstCell = ResolveLocalTargetCell(trace.Snapshots[snapTick], om, tmIdx, anchor.Cell);
+        if (localDstCell is not int dstC)
+            return;
+
+        static bool PipeLeavesCell(VesselPipe pipe, int cell) =>
+            pipe.Use is null ? (!pipe.Neg ? pipe.A == cell : pipe.B == cell) : (pipe.A == cell || pipe.B == cell);
+        static int PipeOtherEnd(VesselPipe pipe, int cell) => pipe.A == cell ? pipe.B : pipe.A;
+
+        var extractPipes = new List<int>();
+        var activeExitsFromOc = new List<int>();
+        for (var pk = 0; pk < m.Pipes.Count; pk++)
+        {
+            var p = m.Pipes[pk];
+            if (!PipeLeavesCell(p, oc)) continue;
+            if (p.Active) activeExitsFromOc.Add(pk);
+            if (PipeOtherEnd(p, oc) == dstC)
+                extractPipes.Add(pk);
+        }
+
+        // In VesselCertify, path @0 runs BEFORE probe @0, and at equal ticks t >= 1 path runs BEFORE probe;
+        // so probe add/spare strictly BEFORE stageTick AND prior timed path add/spare in (0, stageTick] shift the new staging pipe's index.
+        var gc = goal.Cases[anchor.CaseIndex];
+        var probeAddedBeforeStage = gc.Probe.Count(e =>
+        {
+            if (e.MachineIndex != om || e.AtTick >= stageTick) return false;
+            var toks = (e.Edit ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            return toks.Length > 0 && toks[0] is "add" or "spare";
+        });
+        var pathAddedBeforeStage = cert.Path.Steps.Count(e =>
+        {
+            if (e.MachineIndex != om || e.AtTick <= 0 || e.AtTick > stageTick) return false;
+            var toks = (e.Edit ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            return toks.Length > 0 && toks[0] is "add" or "spare";
+        });
+
+        // Family 1 (Preferred): existing staging spare / gated pipes leaving oc -> staging cell
+        var stagedUsed = 0;
+        for (var pk = 0; pk < m.Pipes.Count && stagedUsed < MaxStagingCells; pk++)
+        {
+            var p = m.Pipes[pk];
+            if (!PipeLeavesCell(p, oc)) continue;
+            var stageDest = PipeOtherEnd(p, oc);
+            if (stageDest == dstC || m.Proxy.ContainsKey(stageDest)) continue;
+            var isExt = m.Cap[stageDest] is null;
+            if (isExt)
+            {
+                if (blockersProtected) continue;
+            }
+            else if (!HasRoom(m, stageDest, depth)) continue;
+            if (blockersProtected && !IsIdentityPreservingCell(m, stageDest)) continue;
+            if (!p.Spare && p.Gates.Count == 0) continue;
+
+            stagedUsed++;
+            var steps = new List<VesselTimedEdit>();
+            foreach (var ap in activeExitsFromOc)
+                if (ap != pk)
+                    steps.Add(new VesselTimedEdit(om, stageTick, $"cut {ap}"));
+            if (p.Width > 1)
+                steps.Add(new VesselTimedEdit(om, stageTick, $"width {pk} 1"));
+            if (p.Spare)
+                steps.Add(new VesselTimedEdit(om, stageTick, $"recruit {pk}"));
+            else
+                steps.Add(new VesselTimedEdit(om, stageTick, $"ungate {pk}"));
+            steps.Add(new VesselTimedEdit(om, switchTick, $"cut {pk}"));
+
+            var inactiveSpareExt = extractPipes.Where(epk => m.Pipes[epk].Spare && !m.Pipes[epk].Active).ToList();
+            if (inactiveSpareExt.Count > 0)
+                steps.Add(new VesselTimedEdit(om, switchTick, $"recruit {inactiveSpareExt[0]}"));
+            else
+                steps.Add(new VesselTimedEdit(om, switchTick, $"add {oc}-{dstC} 1"));
+
+            var editCls = steps.All(s => VesselSkeletons.ClassifyVerb(s.Edit) == VesselEditClass.Actuate)
+                ? VesselEditClass.Actuate
+                : VesselEditClass.Rewire;
+            emit(new VesselSkeletonBinding("S12:stage-spare", editCls, steps, StepWeight: steps.Count));
+        }
+
+        if (regime == VesselRegime.Live)
+            return;
+
+        // Family 2 (Licensed retarget / add fallback): up to MaxStagingCells staging cells
+        var stages = FindStagingCells(m, oc, dstC, requiredRoom: depth, requireNonErasing: blockersProtected);
+        var activeExtracts = extractPipes.Where(epk => m.Pipes[epk].Active).ToList();
+        foreach (var stage in stages)
+        {
+            if (activeExtracts.Count > 0)
+            {
+                var primary = activeExtracts[0];
+                var ep = m.Pipes[primary];
+                var steps = new List<VesselTimedEdit>();
+                foreach (var ap in activeExitsFromOc)
+                    if (ap != primary)
+                        steps.Add(new VesselTimedEdit(om, stageTick, $"cut {ap}"));
+                if (ep.Width > 1)
+                    steps.Add(new VesselTimedEdit(om, stageTick, $"width {primary} 1"));
+                var rev = ep.Use is null && ep.Neg;
+                steps.Add(new VesselTimedEdit(om, stageTick, rev ? $"retarget {primary} {stage}-{oc}" : $"retarget {primary} {oc}-{stage}"));
+                steps.Add(new VesselTimedEdit(om, switchTick, rev ? $"retarget {primary} {dstC}-{oc}" : $"retarget {primary} {oc}-{dstC}"));
+                emit(new VesselSkeletonBinding("S12:stage-retarget", VesselEditClass.Rewire, steps, StepWeight: steps.Count));
+            }
+            else
+            {
+                var newStageIdx = m.Pipes.Count + probeAddedBeforeStage + pathAddedBeforeStage;
+                var steps = new List<VesselTimedEdit>();
+                foreach (var ap in activeExitsFromOc)
+                    steps.Add(new VesselTimedEdit(om, stageTick, $"cut {ap}"));
+                steps.Add(new VesselTimedEdit(om, stageTick, $"add {oc}-{stage} 1"));
+                steps.Add(new VesselTimedEdit(om, switchTick, $"cut {newStageIdx}"));
+                steps.Add(new VesselTimedEdit(om, switchTick, $"add {oc}-{dstC} 1"));
+                emit(new VesselSkeletonBinding("S12:stage-add", VesselEditClass.Rewire, steps, StepWeight: steps.Count));
+            }
+        }
+    }
+
+    private readonly record struct BuriedLocation(int AtTick, int Machine, int Cell, int Depth, List<int> BlockerIds);
+
+    private static BuriedLocation? LocateEarliestBuried(VesselPressureTrace trace, int parcelId)
+    {
+        for (var t = 0; t < trace.Snapshots.Count; t++)
+        {
+            var loc = LocateParcelInSnapshot(trace.Snapshots[t], t, parcelId);
+            if (loc is { Depth: >= 1 })
+                return loc;
+        }
+        return null;
+    }
+
+    private static BuriedLocation? LocateParcelInSnapshot(VesselTickSnapshot snap, int tick, int parcelId)
+    {
+        for (var mi = 0; mi < snap.States.Count; mi++)
+        {
+            var st = snap.States[mi];
+            var parcels = st.Parcels;
+            if (parcels is null) continue;
+            var discs = snap.Topology[mi].Disciplines;
+            for (var ci = 0; ci < parcels.Length && ci < discs.Count; ci++)
+            {
+                var disc = discs[ci];
+                if (disc == VesselCellDiscipline.Bag) continue;
+                var list = parcels[ci];
+                for (var i = 0; i < list.Count; i++)
+                {
+                    if (list[i].Id != parcelId) continue;
+                    var depth = disc == VesselCellDiscipline.Fifo ? i : list.Count - 1 - i;
+                    var blockers = new List<int>(depth);
+                    for (var b = 0; b < depth; b++)
+                    {
+                        var bi = disc == VesselCellDiscipline.Fifo ? b : list.Count - 1 - b;
+                        blockers.Add(list[bi].Id);
+                    }
+                    return new BuriedLocation(tick, mi, ci, depth, blockers);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static int? ResolveLocalTargetCell(VesselTickSnapshot snap, int ownerMachine, int targetMachine, int? targetCell)
+    {
+        if (ownerMachine == targetMachine)
+            return targetCell;
+        if (ownerMachine < 0 || ownerMachine >= snap.Topology.Count)
+            return null;
+        var topo = snap.Topology[ownerMachine];
+        foreach (var (localCell, resolved) in topo.ResolvedProxyOwners)
+        {
+            if (resolved is { } pair && pair.OwnerMachine == targetMachine
+                && (targetCell is null || pair.OwnerCell == targetCell.Value))
+            {
+                return localCell;
+            }
+        }
+        return null;
+    }
+
+    private static List<int> FindStagingCells(
+        VesselMachine m,
+        int sourceCell,
+        int? forbiddenTargetCell,
+        int requiredRoom,
+        bool requireNonErasing)
+    {
+        var ordered = new List<int>();
+        var bags = new List<int>();
+        var exts = new List<int>();
+        for (var ci = 0; ci < m.Cap.Count; ci++)
+        {
+            if (ci == sourceCell || ci == forbiddenTargetCell || m.Proxy.ContainsKey(ci)) continue;
+            if (m.Cap[ci] is null)
+            {
+                if (!requireNonErasing) exts.Add(ci);
+                continue;
+            }
+            if (!HasRoom(m, ci, requiredRoom)) continue;
+            if (m.GetDiscipline(ci) != VesselCellDiscipline.Bag) ordered.Add(ci);
+            else if (!requireNonErasing) bags.Add(ci);
+        }
+        return ordered.Concat(bags).Concat(exts).Take(MaxStagingCells).ToList();
+    }
+
+    private static bool IsIdentityPreservingCell(VesselMachine m, int cell) =>
+        cell >= 0 && cell < m.Cap.Count
+        && !m.Proxy.ContainsKey(cell)
+        && m.Cap[cell] is not null
+        && m.GetDiscipline(cell) != VesselCellDiscipline.Bag;
+
+    private static bool HasRoom(VesselMachine m, int cell, int needed) =>
+        cell >= 0 && cell < m.Cap.Count
+        && m.Cap[cell] is int cap
+        && (cap - m.InitialN[cell]) >= needed;
+
+    private static int? ExtractTargetCell(VesselGoalClause clause, int om) => clause switch
+    {
+        VesselParcelAtClause pa when pa.Machine == om => pa.Cell,
+        VesselParcelDeliveredClause pd when pd.Machine == om => pd.Cell,
+        VesselFlowTerm ft when ft.Machine == om => ft.Cell,
+        VesselCountClause cc when cc.Lane.Machine == om => cc.Lane.Ref.Index,
+        _ => null
+    };
+
+    private static HashSet<int> CollectProtectedParcelIds(VesselPhysicalGoal goal)
+    {
+        var ids = new HashSet<int>();
+        foreach (var gc in goal.Cases)
+        {
+            foreach (var cl in gc.Clauses)
+            {
+                if (cl is VesselParcelAtClause { Present: true } pa) ids.Add(pa.ParcelId);
+                else if (cl is VesselParcelDeliveredClause { Expected: true } pd) ids.Add(pd.ParcelId);
+                else if (cl is VesselOrderClause oc)
+                {
+                    foreach (var eid in oc.ExpectedParcelIds)
+                        if (eid > 0) ids.Add(eid);
+                }
+            }
+        }
+        return ids;
+    }
+
     private static VesselProjectedTrace RecordCaseWithProjection(
         IReadOnlyList<VesselMachine> postZeroMachines,
         VesselGoalCase gc,
@@ -954,7 +1531,7 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
         foreach (var pe in gc.Probe)
         {
             if (pe.AtTick == 0)
-                VesselEdits.TryApply(copy[pe.MachineIndex], pe.Edit, out _);
+                VesselEdits.TryApply(copy[pe.MachineIndex], pe.Edit, out _, out _, copy, pe.MachineIndex);
         }
         var edits = new List<VesselTimedEdit>();
         foreach (var inertMi in gc.InertMachines)

@@ -54,16 +54,83 @@ public static class VesselCertify
     /// Probes in <see cref="VesselGoalCase.Probe"/> may still use Fiat edits to construct counterfactuals.</summary>
     public static bool IsFiatAction(string edit)
     {
-        var tokens = edit.Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        var tokens = (edit ?? "").Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         if (tokens.Length == 0)
             return true;
         var verb = tokens[0];
         if (verb is "fill" or "cap" or "mark" or "res" or "goal" or "want" or "invert" or "negate")
             return true;
-        // Adding a pre-filled cell (cell <cap> <init> with init > 0) would fabricate stock by fiat!
-        if (verb == "cell" && tokens.Length == 3 && int.TryParse(tokens[2], out var init) && init > 0)
-            return true;
+        if (verb == "cell")
+        {
+            // Forbid unbounded exterior source creation (`cell *`) as a Fiat action!
+            if (tokens.Length >= 2 && tokens[1] == "*")
+                return true;
+            // Proxy cell append (`cell <m>.<lane> [[k0,...]]`) carries no fiat stock.
+            if (tokens.Length >= 2 && tokens[1].Contains('.'))
+                return false;
+            // Adding a pre-filled cell (scalar init != 0, non-zero typed vector, or non-empty parcel list) fabricates stock by fiat!
+            for (var ti = 2; ti < tokens.Length; ti++)
+            {
+                var tok = tokens[ti];
+                if (tok is "bag" or "fifo" or "lifo" or "B" or "F" or "L")
+                    continue;
+                if (tok.StartsWith('['))
+                {
+                    if (tok != "[]")
+                        return true;
+                    continue;
+                }
+                if (tok.Contains(',') || tok.Contains('#'))
+                {
+                    foreach (var part in tok.Split(',', StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        var numStr = part.Contains(':') ? part[(part.IndexOf(':') + 1)..] : part;
+                        if (!int.TryParse(numStr, out var v) || v != 0)
+                            return true;
+                    }
+                    continue;
+                }
+                if (!int.TryParse(tok, out var init) || init != 0)
+                    return true;
+            }
+        }
         return false;
+    }
+
+    internal static string FingerprintLiveStates(IReadOnlyList<VesselMachine> machines)
+    {
+        var sb = new System.Text.StringBuilder();
+        foreach (var m in machines)
+        {
+            if (m.State is null) { sb.Append("N|"); continue; }
+            sb.Append("S:");
+            sb.Append(string.Join(",", m.State.N));
+            if (m.State.Vec is { } vec)
+            {
+                sb.Append(";V:");
+                for (var c = 0; c < vec.Length; c++)
+                {
+                    if (c > 0) sb.Append('/');
+                    sb.Append(string.Join(",", vec[c]));
+                }
+            }
+            if (m.State.Parcels is { } parcels)
+            {
+                sb.Append(";P:");
+                for (var c = 0; c < parcels.Length; c++)
+                {
+                    sb.Append('[');
+                    for (var i = 0; i < parcels[c].Count; i++)
+                    {
+                        if (i > 0) sb.Append(',');
+                        sb.Append(parcels[c][i].Id).Append('#').Append(parcels[c][i].Kind);
+                    }
+                    sb.Append(']');
+                }
+            }
+            sb.Append('|');
+        }
+        return sb.ToString();
     }
 
     /// <summary>Certifies exactly one <paramref name="path"/> against <paramref name="goal"/>
@@ -79,9 +146,16 @@ public static class VesselCertify
         var baseRev = VesselProject.WorldRevisionOf(machines, safeTicks, []);
         var beforeText = VesselText.Write(machines, safeTicks);
         var beforeStates = machines.Select(m => m.State).ToArray();
+        var beforeLiveFp = FingerprintLiveStates(machines);
         var beforeAsmText = assembly is not null ? VesselText.Write(assembly.Machines, safeTicks) : null;
         var recordings = 0;
         var meterExhausted = false;
+
+        var rootSeedIds = new HashSet<int>();
+        foreach (var rm in machines)
+            foreach (var list in rm.InitialParcels.Values)
+                foreach (var p in list)
+                    if (p.Id > 0) rootSeedIds.Add(p.Id);
 
         bool TryReserve(int count)
         {
@@ -103,6 +177,8 @@ public static class VesselCertify
                 if (!ReferenceEquals(machines[i].State, beforeStates[i]))
                     return false;
             }
+            if (FingerprintLiveStates(machines) != beforeLiveFp)
+                return false;
             if (assembly is not null && VesselText.Write(assembly.Machines, safeTicks) != beforeAsmText)
                 return false;
             return true;
@@ -167,30 +243,51 @@ public static class VesselCertify
 
         // Always guard @0 AND @t>0 path edits through VesselAssemble.TryEdit (defaulting to VesselAssembly.Of(machines)).
         var rootAsm = assembly ?? VesselAssembly.Of(machines);
+        var originalTakingProxies = new HashSet<(int Machine, int Cell)>();
+        for (var rmi = 0; rmi < rootAsm.Machines.Count; rmi++)
+        {
+            var rm = rootAsm.Machines[rmi];
+            foreach (var (pCell, ep) in rm.Proxy)
+            {
+                if (!ep.Formal && rm.Pipes.Any(p => p.A == pCell || p.B == pCell))
+                    originalTakingProxies.Add((rmi, pCell));
+            }
+        }
+
         var curAsm = rootAsm;
         for (var i = 0; i < path.Steps.Count; i++)
         {
             var st = path.Steps[i];
             if (st.AtTick != 0)
                 continue;
-            var editRes = VesselAssemble.TryEdit(curAsm, st.MachineIndex, st.Edit);
+            var editRes = VesselAssemble.TryEdit(curAsm, st.MachineIndex, st.Edit, originalTakingProxies);
             if (editRes.Assembly is null || editRes.Refusals.Count > 0)
                 return FailEarly(VesselTraceRefusalKind.EditRefused, i);
             curAsm = editRes.Assembly;
         }
         var postZeroAsm = curAsm;
 
-        // Also seam-guard every @t > 0 path edit against the post-@0 assembly so timed edits cannot bypass TryEdit!
-        var timedGuardAsm = postZeroAsm;
-        for (var i = 0; i < path.Steps.Count; i++)
+        // Also seam-guard every @t > 0 path edit in tick order against the post-@0 assembly when no case probe adds topology!
+        var anyProbeAddsTopology = goal.Cases.Any(gc => gc.Probe.Any(pe =>
         {
-            var st = path.Steps[i];
-            if (st.AtTick <= 0)
-                continue;
-            var editRes = VesselAssemble.TryEdit(timedGuardAsm, st.MachineIndex, st.Edit);
-            if (editRes.Assembly is null || editRes.Refusals.Count > 0)
-                return FailEarly(VesselTraceRefusalKind.EditRefused, i);
-            timedGuardAsm = editRes.Assembly;
+            var toks = (pe.Edit ?? "").Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            return toks.Length > 0 && toks[0] is "add" or "spare" or "cell" or "socket" or "landmark";
+        }));
+        if (!anyProbeAddsTopology)
+        {
+            var timedGuardAsm = postZeroAsm;
+            var timedIndices = Enumerable.Range(0, path.Steps.Count)
+                .Where(i => path.Steps[i].AtTick > 0)
+                .OrderBy(i => path.Steps[i].AtTick)
+                .ThenBy(i => i);
+            foreach (var i in timedIndices)
+            {
+                var st = path.Steps[i];
+                var editRes = VesselAssemble.TryEdit(timedGuardAsm, st.MachineIndex, st.Edit, originalTakingProxies);
+                if (editRes.Assembly is null || editRes.Refusals.Count > 0)
+                    return FailEarly(VesselTraceRefusalKind.EditRefused, i);
+                timedGuardAsm = editRes.Assembly;
+            }
         }
 
         var postZeroBase = postZeroAsm.Machines.Select(m => m.Clone()).ToList();
@@ -213,16 +310,19 @@ public static class VesselCertify
         {
             var gc = goal.Cases[ci];
 
-            // 1. Reject timed path actions on inert machines OR undoing a probe-cut pipe on a counterfactual case.
+            // 1. Reject timed path actions on inert machines OR any path step undoing a probe-cut pipe on a counterfactual case.
             var inertSet = new HashSet<int>(gc.InertMachines);
             var probeCutPipes = CollectProbeCutPipes(gc.Probe);
             int? illegalTimedStep = null;
             for (var si = 0; si < path.Steps.Count; si++)
             {
                 var st = path.Steps[si];
-                if (st.AtTick <= 0)
-                    continue;
-                if (inertSet.Contains(st.MachineIndex) || UndoesProbeCut(st, probeCutPipes))
+                if (UndoesProbeCut(st, probeCutPipes))
+                {
+                    illegalTimedStep = si;
+                    break;
+                }
+                if (st.AtTick > 0 && inertSet.Contains(st.MachineIndex))
                 {
                     illegalTimedStep = si;
                     break;
@@ -253,7 +353,7 @@ public static class VesselCertify
             {
                 if (pe.AtTick != 0)
                     continue;
-                if (!VesselEdits.TryApply(caseMachines[pe.MachineIndex], pe.Edit, out _))
+                if (!VesselEdits.TryApply(caseMachines[pe.MachineIndex], pe.Edit, out _, out _, caseMachines, pe.MachineIndex))
                 {
                     probeZeroFailed = true;
                     break;
@@ -270,6 +370,59 @@ public static class VesselCertify
                 for (var ki = 0; ki < gc.Clauses.Count; ki++)
                     allTerms.Add(new VesselGoalTermDiff(ci, ki, VesselTermStatus.Refused, VesselWords.AllMask, 0, null, null, null, null));
                 continue;
+            }
+
+            // Collect known positive parcel IDs for this case (initial root + any @0 probe seeds)
+            var knownSeedIds = new HashSet<int>(rootSeedIds);
+            foreach (var cm in caseMachines)
+                foreach (var list in cm.InitialParcels.Values)
+                    foreach (var p in list)
+                        if (p.Id > 0) knownSeedIds.Add(p.Id);
+
+            // If probes added topology, run per-case TryEdit guard on @t > 0 path steps interleaved with @t > 0 probe edits in tick order
+            if (anyProbeAddsTopology && timedPathTagged.Count > 0)
+            {
+                var caseGuardAsm = VesselAssembly.Of(caseMachines);
+                var interleaved = new List<TaggedEdit>(timedPathTagged.Count + gc.Probe.Count);
+                interleaved.AddRange(timedPathTagged);
+                for (var pi = 0; pi < gc.Probe.Count; pi++)
+                {
+                    if (gc.Probe[pi].AtTick > 0)
+                        interleaved.Add(new TaggedEdit(gc.Probe[pi], IsPath: false, OriginalIndex: pi));
+                }
+                int? caseBadStep = null;
+                foreach (var item in interleaved.OrderBy(t => t.Edit.AtTick).ThenBy(t => t.IsPath ? 0 : 1).ThenBy(t => t.OriginalIndex))
+                {
+                    if (item.IsPath)
+                    {
+                        var editRes = VesselAssemble.TryEdit(caseGuardAsm, item.Edit.MachineIndex, item.Edit.Edit, originalTakingProxies);
+                        if (editRes.Assembly is null || editRes.Refusals.Count > 0)
+                        {
+                            caseBadStep = item.OriginalIndex;
+                            break;
+                        }
+                        caseGuardAsm = editRes.Assembly;
+                    }
+                    else
+                    {
+                        var nextMachines = caseGuardAsm.Machines.Select(m => m.Clone()).ToList();
+                        if (VesselEdits.TryApply(nextMachines[item.Edit.MachineIndex], item.Edit.Edit, out _, out _, nextMachines, item.Edit.MachineIndex))
+                            caseGuardAsm = new VesselAssembly(nextMachines, caseGuardAsm.Witness);
+                    }
+                }
+                if (caseBadStep is int bs)
+                {
+                    anyHardRefusal = true;
+                    firstRefusedStep ??= bs;
+                    if (topRefusal == VesselTraceRefusalKind.None)
+                        topRefusal = VesselTraceRefusalKind.EditRefused;
+                    pressures.Add(null);
+                    caseTraces.Add(null);
+                    caseRevs.Add(0);
+                    for (var ki = 0; ki < gc.Clauses.Count; ki++)
+                        allTerms.Add(new VesselGoalTermDiff(ci, ki, VesselTermStatus.Refused, VesselWords.AllMask, path.Steps[bs].AtTick, null, null, null, null));
+                    continue;
+                }
             }
 
             var taggedCaseEdits = new List<TaggedEdit>();
@@ -378,7 +531,8 @@ public static class VesselCertify
                 continue;
             }
 
-            if (pressure.WorldRefusalCount > 0 || trace.WorldRefusals.Count > 0)
+            if (pressure.WorldRefusalCount > 0 || trace.WorldRefusals.Count > 0
+                || pressure.StructuralRefusals.Count > 0 || pressure.QuantumWorkCapped)
             {
                 anyHardRefusal = true;
                 if (topRefusal == VesselTraceRefusalKind.None)
@@ -416,7 +570,7 @@ public static class VesselCertify
                 var clause = gc.Clauses[ki];
                 var term = EvaluateClause(
                     ci, ki, clause, caseMachines, caseEdits, goal.Ticks,
-                    trace, pressure, laneIndex, caseAsmForPassivity, timedPathTagged, TryReserve);
+                    trace, pressure, laneIndex, caseAsmForPassivity, timedPathTagged, knownSeedIds, TryReserve);
                 allTerms.Add(term);
             }
             if (meterExhausted)
@@ -460,25 +614,25 @@ public static class VesselCertify
             Recordings: recordings, MeterExhausted: meterExhausted);
     }
 
-    private static HashSet<(int Machine, int Pipe)> CollectProbeCutPipes(IReadOnlyList<VesselTimedEdit> probe)
+    private static List<(int Machine, int Pipe, int Tick)> CollectProbeCutPipes(IReadOnlyList<VesselTimedEdit> probe)
     {
-        var cuts = new HashSet<(int, int)>();
+        var cuts = new List<(int, int, int)>();
         foreach (var pe in probe)
         {
-            var tokens = pe.Edit.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            var tokens = (pe.Edit ?? "").Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
             if (tokens.Length == 2 && tokens[0] == "cut" && int.TryParse(tokens[1], out var p))
-                cuts.Add((pe.MachineIndex, p));
+                cuts.Add((pe.MachineIndex, p, pe.AtTick));
         }
         return cuts;
     }
 
-    private static bool UndoesProbeCut(VesselTimedEdit step, HashSet<(int Machine, int Pipe)> probeCuts)
+    private static bool UndoesProbeCut(VesselTimedEdit step, List<(int Machine, int Pipe, int Tick)> probeCuts)
     {
         if (probeCuts.Count == 0)
             return false;
-        var tokens = step.Edit.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var tokens = (step.Edit ?? "").Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         if (tokens.Length == 2 && tokens[0] == "recruit" && int.TryParse(tokens[1], out var p))
-            return probeCuts.Contains((step.MachineIndex, p));
+            return probeCuts.Any(pc => pc.Machine == step.MachineIndex && pc.Pipe == p && step.AtTick >= pc.Tick);
         return false;
     }
 
@@ -494,6 +648,7 @@ public static class VesselCertify
         Dictionary<VesselLaneRef, int> laneIndex,
         VesselAssembly caseAssembly,
         IReadOnlyList<TaggedEdit> timedPathSteps,
+        HashSet<int> knownSeedIds,
         Func<int, bool> tryReserve)
     {
         switch (clause)
@@ -506,6 +661,15 @@ public static class VesselCertify
 
             case VesselFlowTerm ft:
                 return EvaluateFlow(caseIdx, clauseIdx, ft, caseMachines, ticks, pressure);
+
+            case VesselParcelAtClause pa:
+                return EvaluateParcelAt(caseIdx, clauseIdx, pa, caseMachines, ticks, pressure, knownSeedIds);
+
+            case VesselParcelDeliveredClause pd:
+                return EvaluateParcelDelivered(caseIdx, clauseIdx, pd, caseMachines, ticks, pressure, knownSeedIds);
+
+            case VesselOrderClause oc:
+                return EvaluateOrder(caseIdx, clauseIdx, oc, caseMachines, ticks, pressure, knownSeedIds);
 
             case VesselPhaseGoalClause pc:
             {
@@ -800,6 +964,8 @@ public static class VesselCertify
             return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Refused, VesselWords.AllMask, null, null, null, null, null);
         if (ft.Machine < 0 || ft.Machine >= caseMachines.Count)
             return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.AbsentRole, VesselWords.AllMask, null, null, null, null, null);
+        if (ft.Kind is int ftk && (ftk < 0 || ftk >= caseMachines[ft.Machine].KindCount))
+            return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.AbsentRole, VesselWords.AllMask, null, null, null, null, null);
 
         foreach (var om in ft.CounterpartOwners)
         {
@@ -812,63 +978,139 @@ public static class VesselCertify
                 return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.AbsentRole, VesselWords.AllMask, null, null, null, null, null);
         }
 
-        var targetM = ft.Machine;
-        int? targetC = ft.Cell;
-        if (targetC is int ci)
-        {
-            var m = caseMachines[targetM];
-            if (ci < 0 || ci >= m.Cap.Count)
-                return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.AbsentRole, VesselWords.AllMask, null, null, null, null, null);
-            if (m.Proxy.TryGetValue(ci, out var ep))
-            {
-                if (ep.Formal)
-                    return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Open, VesselWords.AllMask, null, null, null, null, null);
-                if (ep.Peer < 0 || ep.Peer >= caseMachines.Count)
-                    return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Refused, VesselWords.AllMask, null, null, null, null, null);
-                var peer = caseMachines[ep.Peer];
-                if (ep.Lane < 0 || ep.Lane >= peer.Port.Count || peer.Port[ep.Lane].Kind != VesselRefKind.Cell)
-                    return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Refused, VesselWords.AllMask, null, null, null, null, null);
-                targetM = ep.Peer;
-                targetC = peer.Port[ep.Lane].Index;
-            }
-        }
-
         var isInto = ft.Direction == VesselWords.Bit(VesselWords.After);
         var isOut = ft.Direction == VesselWords.Bit(VesselWords.Before);
         if (!isInto && !isOut)
             return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Refused, VesselWords.AllMask, null, null, null, null, null);
 
+        // Resolve target cell + local kind per tick from pressure snapshots (supporting mid-run plug/replug & CollapseToBulk refusal).
+        var resolvedByTick = new Dictionary<int, (int Om, int Oc, int? OwnerKind)>();
+        if (ft.Cell is int ci)
+        {
+            for (var t = ft.Window.First; t <= ft.Window.Last; t++)
+            {
+                if (t >= pressure.Snapshots.Count)
+                    return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Unobserved, VesselWords.AllMask, t, null, null, null, null);
+                var snap = pressure.Snapshots[t];
+                var topo = snap.Topology[ft.Machine];
+                if (ci < 0 || ci >= topo.Cap.Count)
+                    return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.AbsentRole, VesselWords.AllMask, t, null, null, null, null);
+                if (topo.Proxy.TryGetValue(ci, out var ep))
+                {
+                    if (ep.Formal)
+                        return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Open, VesselWords.AllMask, t, null, null, null, null);
+                    if (!topo.ResolvedProxyOwners.TryGetValue(ci, out var pair) || pair is null)
+                        return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Refused, VesselWords.AllMask, t, null, null, null, null);
+                    var (om, oc) = pair.Value;
+                    var peerK = snap.Topology[om].KindCount;
+                    int[]? explicitMap = topo.ProxyKindMaps.TryGetValue(ci, out var kmap) ? kmap : null;
+                    if (!VesselStitch.TryClassifyKindMap(topo.KindCount, peerK, explicitMap, out var seamKind, out var rmap))
+                        return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Refused, VesselWords.AllMask, t, null, null, null, null);
+                    int? ownerKind = null;
+                    if (ft.Kind is int tk)
+                    {
+                        if (seamKind == VesselSeamKind.CollapseToBulk)
+                            return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Unobserved, VesselWords.AllMask, t, null, null, null, null);
+                        if (tk < 0 || tk >= rmap.Length || rmap[tk] < 0 || rmap[tk] >= peerK)
+                            return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.AbsentRole, VesselWords.AllMask, t, null, null, null, null);
+                        ownerKind = rmap[tk];
+                    }
+                    resolvedByTick[t] = (om, oc, ownerKind);
+                }
+                else
+                {
+                    resolvedByTick[t] = (ft.Machine, ci, ft.Kind);
+                }
+            }
+        }
+
         var total = 0;
         int? firstExceedTick = null;
-        foreach (var tr in pressure.Transfers)
+        if (ft.Kind is not null)
         {
-            if (tr.Tick < ft.Window.First || tr.Tick > ft.Window.Last)
-                continue;
-            if (tr.SrcOwnerMachine == tr.DstOwnerMachine && tr.SrcOwnerCell == tr.DstOwnerCell)
-                continue;
-
-            int counterpartOwner;
-            if (isInto)
+            foreach (var tr in pressure.TypedTransfers)
             {
-                if (tr.DstOwnerMachine != targetM || (targetC is int tc && tr.DstOwnerCell != tc))
+                if (tr.Tick < ft.Window.First || tr.Tick > ft.Window.Last)
                     continue;
-                counterpartOwner = tr.SrcOwnerMachine;
+                if (tr.SrcOwnerMachine == tr.DstOwnerMachine && tr.SrcOwnerCell == tr.DstOwnerCell)
+                    continue;
+
+                var targetM = ft.Machine;
+                int? targetC = null;
+                var wantKind = ft.Kind.Value;
+                if (ft.Cell is not null)
+                {
+                    var r = resolvedByTick[tr.Tick];
+                    targetM = r.Om;
+                    targetC = r.Oc;
+                    wantKind = r.OwnerKind!.Value;
+                }
+
+                int counterpartOwner;
+                if (isInto)
+                {
+                    if (tr.DstOwnerMachine != targetM || (targetC is int tc && tr.DstOwnerCell != tc) || tr.DstLocalKind != wantKind)
+                        continue;
+                    counterpartOwner = tr.SrcOwnerMachine;
+                }
+                else
+                {
+                    if (tr.SrcOwnerMachine != targetM || (targetC is int tc && tr.SrcOwnerCell != tc) || tr.SrcLocalKind != wantKind)
+                        continue;
+                    counterpartOwner = tr.DstOwnerMachine;
+                }
+
+                if (ft.CounterpartOwners.Count > 0 && !ContainsInt(ft.CounterpartOwners, counterpartOwner))
+                    continue;
+                if (ft.PipeOwners.Count > 0 && !ContainsInt(ft.PipeOwners, tr.PipeMachine))
+                    continue;
+
+                checked { total += tr.Amount; }
+                if (ft.MaxAccepted is int maxA && total > maxA && firstExceedTick is null)
+                    firstExceedTick = tr.Tick;
             }
-            else
+        }
+        else
+        {
+            foreach (var tr in pressure.Transfers)
             {
-                if (tr.SrcOwnerMachine != targetM || (targetC is int tc && tr.SrcOwnerCell != tc))
+                if (tr.Tick < ft.Window.First || tr.Tick > ft.Window.Last)
                     continue;
-                counterpartOwner = tr.DstOwnerMachine;
+                if (tr.SrcOwnerMachine == tr.DstOwnerMachine && tr.SrcOwnerCell == tr.DstOwnerCell)
+                    continue;
+
+                var targetM = ft.Machine;
+                int? targetC = null;
+                if (ft.Cell is not null)
+                {
+                    var r = resolvedByTick[tr.Tick];
+                    targetM = r.Om;
+                    targetC = r.Oc;
+                }
+
+                int counterpartOwner;
+                if (isInto)
+                {
+                    if (tr.DstOwnerMachine != targetM || (targetC is int tc && tr.DstOwnerCell != tc))
+                        continue;
+                    counterpartOwner = tr.SrcOwnerMachine;
+                }
+                else
+                {
+                    if (tr.SrcOwnerMachine != targetM || (targetC is int tc && tr.SrcOwnerCell != tc))
+                        continue;
+                    counterpartOwner = tr.DstOwnerMachine;
+                }
+
+                if (ft.CounterpartOwners.Count > 0 && !ContainsInt(ft.CounterpartOwners, counterpartOwner))
+                    continue;
+                if (ft.PipeOwners.Count > 0 && !ContainsInt(ft.PipeOwners, tr.PipeMachine))
+                    continue;
+
+                checked { total += tr.Amount; }
+                if (ft.MaxAccepted is int maxA && total > maxA && firstExceedTick is null)
+                    firstExceedTick = tr.Tick;
             }
-
-            if (ft.CounterpartOwners.Count > 0 && !ContainsInt(ft.CounterpartOwners, counterpartOwner))
-                continue;
-            if (ft.PipeOwners.Count > 0 && !ContainsInt(ft.PipeOwners, tr.PipeMachine))
-                continue;
-
-            checked { total += tr.Amount; }
-            if (ft.MaxAccepted is int maxA && total > maxA && firstExceedTick is null)
-                firstExceedTick = tr.Tick;
         }
 
         if (total < ft.MinAccepted)
@@ -891,6 +1133,338 @@ public static class VesselCertify
                 VesselWords.AllMask, 0, total, null, null, null);
         }
         return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Met, AtMask, null, total, null, null, null);
+    }
+
+    private static VesselGoalTermDiff EvaluateParcelAt(
+        int caseIdx,
+        int clauseIdx,
+        VesselParcelAtClause pa,
+        IReadOnlyList<VesselMachine> caseMachines,
+        int ticks,
+        VesselPressureTrace pressure,
+        HashSet<int> knownSeedIds)
+    {
+        if (pa.Machine < 0 || pa.Machine >= caseMachines.Count
+            || pa.Window.First < 0 || pa.Window.Last < pa.Window.First || pa.Window.Last > ticks)
+            return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.AbsentRole, VesselWords.AllMask, null, null, null, null, null);
+        if (pa.ParcelId <= 0 || !knownSeedIds.Contains(pa.ParcelId))
+            return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.AbsentRole, VesselWords.AllMask, null, null, null, null, null);
+        if (!pa.Present && pressure.OpenSlotSkipCount > 0)
+            return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Unobserved, VesselWords.AllMask, null, null, null, null, null);
+
+        var erasedBefore = pressure.UnitTransfers.Any(u => u.SrcParcelId == pa.ParcelId && u.IdErased && u.Tick <= pa.Window.Last);
+        var anyMet = false;
+        var anyUnmet = false;
+        var sawOpen = false;
+        var sawUnobserved = false;
+        int? firstUnresolvedTick = null;
+        int? firstFail = null;
+        int? lastDepth = null;
+
+        for (var t = pa.Window.First; t <= pa.Window.Last; t++)
+        {
+            if (t >= pressure.Snapshots.Count)
+            {
+                if (pa.Quantifier == VesselWindowQuantifier.All)
+                    return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Unobserved, VesselWords.AllMask, t, null, null, null, null);
+                sawUnobserved = true;
+                firstUnresolvedTick ??= t;
+                continue;
+            }
+
+            var snap = pressure.Snapshots[t];
+            var topo = snap.Topology[pa.Machine];
+            if (pa.Cell < 0 || pa.Cell >= topo.Cap.Count)
+                return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.AbsentRole, VesselWords.AllMask, t, null, null, null, null);
+
+            var ownerM = pa.Machine;
+            var ownerC = pa.Cell;
+            if (topo.Proxy.TryGetValue(pa.Cell, out var ep))
+            {
+                if (ep.Formal)
+                {
+                    if (pa.Quantifier == VesselWindowQuantifier.All)
+                        return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Open, VesselWords.AllMask, t, null, null, null, null);
+                    sawOpen = true;
+                    firstUnresolvedTick ??= t;
+                    continue;
+                }
+                if (!topo.ResolvedProxyOwners.TryGetValue(pa.Cell, out var pair) || pair is null)
+                {
+                    if (pa.Quantifier == VesselWindowQuantifier.All)
+                        return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Unobserved, VesselWords.AllMask, t, null, null, null, null);
+                    sawUnobserved = true;
+                    firstUnresolvedTick ??= t;
+                    continue;
+                }
+                (ownerM, ownerC) = pair.Value;
+            }
+
+            if (snap.Topology[ownerM].Cap[ownerC] is null)
+            {
+                if (pa.Quantifier == VesselWindowQuantifier.All)
+                    return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Unobserved, VesselWords.AllMask, t, null, null, null, null);
+                sawUnobserved = true;
+                firstUnresolvedTick ??= t;
+                continue;
+            }
+
+            var disc = snap.Topology[ownerM].Disciplines[ownerC];
+            var parcels = snap.States[ownerM].Parcels;
+            var list = parcels is not null && ownerC < parcels.Length ? parcels[ownerC] : [];
+            var idx = -1;
+            for (var i = 0; i < list.Count; i++)
+                if (list[i].Id == pa.ParcelId) { idx = i; break; }
+
+            var foundHere = disc != VesselCellDiscipline.Bag && idx >= 0;
+            int? depth = foundHere ? (disc == VesselCellDiscipline.Fifo ? idx : list.Count - 1 - idx) : null;
+            lastDepth = depth;
+
+            var matches = pa.Present
+                ? foundHere && (pa.DepthFromHead is null || depth == pa.DepthFromHead.Value)
+                : !foundHere;
+
+            if (matches) anyMet = true;
+            else
+            {
+                anyUnmet = true;
+                firstFail ??= t;
+            }
+        }
+
+        if (pa.Quantifier == VesselWindowQuantifier.Exists && !anyMet)
+        {
+            if (sawOpen)
+                return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Open, VesselWords.AllMask, firstUnresolvedTick, null, null, null, null);
+            if (sawUnobserved)
+                return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Unobserved, VesselWords.AllMask, firstUnresolvedTick, null, null, null, null);
+        }
+
+        var satisfied = pa.Quantifier == VesselWindowQuantifier.All ? !anyUnmet : anyMet;
+        return new VesselGoalTermDiff(
+            caseIdx, clauseIdx,
+            satisfied ? VesselTermStatus.Met : VesselTermStatus.Unmet,
+            satisfied ? AtMask : (pa.Present ? VesselWords.Bit(VesselWords.After) : VesselWords.Bit(VesselWords.Before)),
+            satisfied ? null : firstFail,
+            lastDepth, null, null, null)
+        {
+            IdentityErased = !satisfied && pa.Present && erasedBefore
+        };
+    }
+
+    private static VesselGoalTermDiff EvaluateParcelDelivered(
+        int caseIdx,
+        int clauseIdx,
+        VesselParcelDeliveredClause pd,
+        IReadOnlyList<VesselMachine> caseMachines,
+        int ticks,
+        VesselPressureTrace pressure,
+        HashSet<int> knownSeedIds)
+    {
+        var bitAfter = VesselWords.Bit(VesselWords.After);
+        var bitBefore = VesselWords.Bit(VesselWords.Before);
+        if (pd.Machine < 0 || pd.Machine >= caseMachines.Count
+            || pd.Window.First < 1 || pd.Window.Last < pd.Window.First || pd.Window.Last > ticks
+            || (pd.Direction != bitAfter && pd.Direction != bitBefore))
+            return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.AbsentRole, VesselWords.AllMask, null, null, null, null, null);
+        if (pd.ParcelId <= 0 || !knownSeedIds.Contains(pd.ParcelId))
+            return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.AbsentRole, VesselWords.AllMask, null, null, null, null, null);
+        if (pd.CounterpartOwners.Any(c => c < 0 || c >= caseMachines.Count)
+            || pd.PipeOwners.Any(p => p < 0 || p >= caseMachines.Count))
+            return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.AbsentRole, VesselWords.AllMask, null, null, null, null, null);
+
+        var resolvedTargetOwners = new Dictionary<int, (int Om, int Oc)>();
+        if (pd.Cell is int targetCell)
+        {
+            for (var t = pd.Window.First; t <= pd.Window.Last; t++)
+            {
+                if (t >= pressure.Snapshots.Count)
+                    return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Unobserved, VesselWords.AllMask, t, null, null, null, null);
+                var topo = pressure.Snapshots[t].Topology[pd.Machine];
+                if (targetCell < 0 || targetCell >= topo.Cap.Count)
+                    return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.AbsentRole, VesselWords.AllMask, t, null, null, null, null);
+                if (topo.Proxy.TryGetValue(targetCell, out var ep))
+                {
+                    if (ep.Formal)
+                        return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Open, VesselWords.AllMask, t, null, null, null, null);
+                    if (!topo.ResolvedProxyOwners.TryGetValue(targetCell, out var pair) || pair is null)
+                        return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Unobserved, VesselWords.AllMask, t, null, null, null, null);
+                    resolvedTargetOwners[t] = pair.Value;
+                }
+                else
+                {
+                    resolvedTargetOwners[t] = (pd.Machine, targetCell);
+                }
+            }
+        }
+
+        if (!pd.Expected && pressure.OpenSlotSkipCount > 0)
+            return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Unobserved, VesselWords.AllMask, null, null, null, null, null);
+
+        var isInto = pd.Direction == bitAfter;
+        var matchedCount = 0;
+        var sawErasedAttempt = false;
+        int? firstTick = null;
+
+        foreach (var u in pressure.UnitTransfers)
+        {
+            if (u.Tick < pd.Window.First || u.Tick > pd.Window.Last) continue;
+            if (pd.Cell is not null)
+            {
+                var (wantM, wantC) = resolvedTargetOwners[u.Tick];
+                var obsM = isInto ? u.DstOwnerMachine : u.SrcOwnerMachine;
+                var obsC = isInto ? u.DstOwnerCell : u.SrcOwnerCell;
+                if (obsM != wantM || obsC != wantC) continue;
+            }
+            else
+            {
+                if (caseMachines.Count >= 2 && u.SrcOwnerMachine == u.DstOwnerMachine) continue;
+                var matchM = isInto ? u.DstOwnerMachine == pd.Machine : u.SrcOwnerMachine == pd.Machine;
+                if (!matchM) continue;
+            }
+            if (pd.CounterpartOwners.Count > 0 && !ContainsInt(pd.CounterpartOwners, isInto ? u.SrcOwnerMachine : u.DstOwnerMachine)) continue;
+            if (pd.PipeOwners.Count > 0 && !ContainsInt(pd.PipeOwners, u.PipeMachine)) continue;
+            if (u.SrcParcelId != pd.ParcelId) continue;
+
+            // For avoidance (Expected == false), count ANY physical crossing of SrcParcelId (ignoring RequireRetained)
+            // so dumping a protected parcel into an erasing Bag/'*' NEVER certifies Met!
+            if (pd.Expected && pd.RequireRetained && (u.IdErased || u.DstParcelId != pd.ParcelId))
+            {
+                sawErasedAttempt = true;
+                continue;
+            }
+            matchedCount++;
+            firstTick ??= u.Tick;
+        }
+
+        var erasedAnywhere = sawErasedAttempt || pressure.UnitTransfers.Any(u => u.SrcParcelId == pd.ParcelId && u.IdErased && u.Tick <= pd.Window.Last);
+        var satisfied = pd.Expected ? matchedCount >= 1 : matchedCount == 0;
+        return new VesselGoalTermDiff(
+            caseIdx, clauseIdx,
+            satisfied ? VesselTermStatus.Met : VesselTermStatus.Unmet,
+            satisfied ? AtMask : (pd.Expected ? bitAfter : bitBefore),
+            satisfied ? null : (pd.Expected ? pd.Window.Last : firstTick),
+            matchedCount, null, null, null)
+        {
+            IdentityErased = !satisfied && pd.Expected && erasedAnywhere
+        };
+    }
+
+    private static VesselGoalTermDiff EvaluateOrder(
+        int caseIdx,
+        int clauseIdx,
+        VesselOrderClause oc,
+        IReadOnlyList<VesselMachine> caseMachines,
+        int ticks,
+        VesselPressureTrace pressure,
+        HashSet<int> knownSeedIds)
+    {
+        var bitAfter = VesselWords.Bit(VesselWords.After);
+        var bitBefore = VesselWords.Bit(VesselWords.Before);
+        if (oc.Machine < 0 || oc.Machine >= caseMachines.Count
+            || oc.Window.First < 1 || oc.Window.Last < oc.Window.First || oc.Window.Last > ticks
+            || (oc.Direction != bitAfter && oc.Direction != bitBefore))
+            return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.AbsentRole, VesselWords.AllMask, null, null, null, null, null);
+        foreach (var eid in oc.ExpectedParcelIds)
+            if (eid < 0 || (eid > 0 && !knownSeedIds.Contains(eid)))
+                return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.AbsentRole, VesselWords.AllMask, null, null, null, null, null);
+
+        var resolvedTargetOwners = new Dictionary<int, (int Om, int Oc)>();
+        if (oc.Cell is int targetCell)
+        {
+            for (var t = oc.Window.First; t <= oc.Window.Last; t++)
+            {
+                if (t >= pressure.Snapshots.Count)
+                    return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Unobserved, VesselWords.AllMask, t, null, null, null, null);
+                var topo = pressure.Snapshots[t].Topology[oc.Machine];
+                if (targetCell < 0 || targetCell >= topo.Cap.Count)
+                    return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.AbsentRole, VesselWords.AllMask, t, null, null, null, null);
+                if (topo.Proxy.TryGetValue(targetCell, out var ep))
+                {
+                    if (ep.Formal)
+                        return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Open, VesselWords.AllMask, t, null, null, null, null);
+                    if (!topo.ResolvedProxyOwners.TryGetValue(targetCell, out var pair) || pair is null)
+                        return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Unobserved, VesselWords.AllMask, t, null, null, null, null);
+                    resolvedTargetOwners[t] = pair.Value;
+                }
+                else
+                {
+                    resolvedTargetOwners[t] = (oc.Machine, targetCell);
+                }
+            }
+        }
+
+        if (pressure.OpenSlotSkipCount > 0)
+            return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Unobserved, VesselWords.AllMask, null, null, null, null, null);
+
+        var isInto = oc.Direction == bitAfter;
+        var matched = pressure.UnitTransfers
+            .Where(u =>
+            {
+                if (u.Tick < oc.Window.First || u.Tick > oc.Window.Last) return false;
+                if (oc.Cell is not null)
+                {
+                    var (wantM, wantC) = resolvedTargetOwners[u.Tick];
+                    return (isInto ? u.DstOwnerMachine : u.SrcOwnerMachine) == wantM
+                        && (isInto ? u.DstOwnerCell : u.SrcOwnerCell) == wantC;
+                }
+                if (caseMachines.Count >= 2 && u.SrcOwnerMachine == u.DstOwnerMachine) return false;
+                return (isInto ? u.DstOwnerMachine : u.SrcOwnerMachine) == oc.Machine;
+            })
+            .ToList();
+
+        // Refuse ambiguous multi-cell same-tick ordering when Cell == null (both ExactSequence and subsequence).
+        if (oc.Cell is null)
+        {
+            if (oc.ExactSequence)
+            {
+                foreach (var grp in matched.GroupBy(u => u.Tick))
+                {
+                    var distinctCells = grp.Select(u => isInto ? u.DstOwnerCell : u.SrcOwnerCell).Distinct().Count();
+                    if (distinctCells >= 2)
+                        return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Unobserved, VesselWords.AllMask, grp.Key, matched.Count, null, null, null);
+                }
+            }
+            else
+            {
+                var expectedSet = new HashSet<int>(oc.ExpectedParcelIds);
+                foreach (var grp in matched.GroupBy(u => u.Tick))
+                {
+                    var expHits = grp.Where(u => expectedSet.Contains(isInto ? u.DstParcelId : u.SrcParcelId)).ToList();
+                    if (expHits.Count >= 2 && expHits.Select(u => isInto ? u.DstOwnerCell : u.SrcOwnerCell).Distinct().Count() >= 2)
+                        return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Unobserved, VesselWords.AllMask, grp.Key, matched.Count, null, null, null);
+                }
+            }
+        }
+
+        var observed = matched
+            .OrderBy(u => u.Tick)
+            .ThenBy(u => isInto ? u.ArrivalOrdinal : u.ExitOrdinal)
+            .Select(u => isInto ? u.DstParcelId : u.SrcParcelId)
+            .ToList();
+
+        bool ok;
+        if (oc.ExactSequence)
+        {
+            ok = observed.SequenceEqual(oc.ExpectedParcelIds);
+        }
+        else
+        {
+            var pos = 0;
+            foreach (var id in observed)
+            {
+                if (pos < oc.ExpectedParcelIds.Count && id == oc.ExpectedParcelIds[pos])
+                    pos++;
+            }
+            ok = pos == oc.ExpectedParcelIds.Count;
+        }
+
+        return new VesselGoalTermDiff(
+            caseIdx, clauseIdx,
+            ok ? VesselTermStatus.Met : VesselTermStatus.Unmet,
+            ok ? AtMask : bitAfter,
+            ok ? null : oc.Window.Last,
+            observed.Count, null, null, null);
     }
 
     private static bool ContainsInt(IReadOnlyList<int> list, int value)

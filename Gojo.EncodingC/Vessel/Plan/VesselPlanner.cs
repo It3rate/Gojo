@@ -41,6 +41,9 @@ public sealed record VesselPlanBudget(
 
     public static VesselPlanBudget DefaultRepair(IReadOnlySet<int>? actors = null) =>
         new(MaxSteps: 5, MaxEditCost: 8, MaxSubgoalDepth: 2, MaxForks: 256, MaxExecutedTicks: 4096, MaxBindingsPerAnchor: 24, MaxResults: 8, AllowedActors: actors);
+
+    public static VesselPlanBudget DefaultStaged(IReadOnlySet<int>? actors = null) =>
+        new(MaxSteps: 6, MaxEditCost: 12, MaxSubgoalDepth: 2, MaxForks: 128, MaxExecutedTicks: 2048, MaxBindingsPerAnchor: 18, MaxResults: 8, AllowedActors: actors);
 }
 
 public readonly record struct VesselSubgoalKey(VesselPressureKind Kind, int Machine, VesselRef Ref, int WantMask);
@@ -97,7 +100,10 @@ public sealed record VesselPlanResult(
     int ForksUsed,
     int TicksExecuted,
     VesselPlanBudget Budget,
-    int RecordingsUsed = 0);
+    int RecordingsUsed = 0)
+{
+    public int DroppedByMaxSteps { get; init; }
+}
 
 /// <summary>External, bounded, cost-layered subgoal planner (Axiom 1: proposes outside Core,
 /// certifies every fork through <see cref="VesselCertify.Path"/>).</summary>
@@ -183,6 +189,8 @@ public static class VesselPlanner
                 return false;
             if (regime == VesselRegime.Repair && e.AtTick != 0)
                 return false;
+            if (regime == VesselRegime.Staged && e.AtTick < 0)
+                return false;
             if (budget.AllowedActors is not null && !budget.AllowedActors.Contains(e.MachineIndex))
                 return false;
         }
@@ -201,7 +209,13 @@ public static class VesselPlanner
         IVesselCertificateObserver? observer = null,
         IVesselReplayMeter? meter = null)
     {
-        var b = budget ?? (regime == VesselRegime.Live ? VesselPlanBudget.DefaultLive() : VesselPlanBudget.DefaultRepair());
+        var b = budget ?? regime switch
+        {
+            VesselRegime.Live => VesselPlanBudget.DefaultLive(),
+            VesselRegime.Repair => VesselPlanBudget.DefaultRepair(),
+            VesselRegime.Staged => VesselPlanBudget.DefaultStaged(),
+            _ => VesselPlanBudget.DefaultRepair()
+        };
         if (b.Problem() is not null)
         {
             return new VesselPlanResult(
@@ -331,6 +345,7 @@ public static class VesselPlanner
         var truncatedByCap = false;
         var anyCandidateGenerated = false;
         var anyDepthBlocked = false;
+        var droppedByMaxSteps = 0;
         var subDepthReached = false;
 
         void ConsiderCandidate(int fromNodeId, VesselPath nextPath, VesselSubgoalKey? viaSubgoal, VesselSkeletonBinding? lastBinding)
@@ -343,6 +358,7 @@ public static class VesselPlanner
             if (nextPath.StepCount > budget.MaxSteps)
             {
                 anyDepthBlocked = true;
+                droppedByMaxSteps++;
                 if (nextPath.EditCount <= winningCost)
                     truncatedByCap = true;
                 return;
@@ -542,7 +558,10 @@ public static class VesselPlanner
             return new VesselPlanResult(
                 VesselPlanOutcome.Certified, VesselPlanCause.None,
                 winners, truncatedByCap || counters.BudgetHit, null,
-                counters.Trace, counters.ForksUsed, counters.TicksExecuted, budget, meter.RecordingsReserved);
+                counters.Trace, counters.ForksUsed, counters.TicksExecuted, budget, meter.RecordingsReserved)
+            {
+                DroppedByMaxSteps = droppedByMaxSteps
+            };
         }
 
         VesselPlanCause failCause;
@@ -564,7 +583,10 @@ public static class VesselPlanner
         return new VesselPlanResult(
             VesselPlanOutcome.Unresolved, failCause,
             [], truncatedByCap || counters.BudgetHit, bestPartial,
-            counters.Trace, counters.ForksUsed, counters.TicksExecuted, budget, meter.RecordingsReserved);
+            counters.Trace, counters.ForksUsed, counters.TicksExecuted, budget, meter.RecordingsReserved)
+        {
+            DroppedByMaxSteps = droppedByMaxSteps
+        };
     }
 
     private static List<VesselMachine>? ApplyZeroSteps(IReadOnlyList<VesselMachine> machines, VesselPath path)
@@ -576,7 +598,7 @@ public static class VesselPlanner
                 continue;
             if (st.MachineIndex < 0 || st.MachineIndex >= copy.Count)
                 return null;
-            if (!VesselEdits.TryApply(copy[st.MachineIndex], st.Edit, out _))
+            if (!VesselEdits.TryApply(copy[st.MachineIndex], st.Edit, out _, out _, copy, st.MachineIndex))
                 return null;
         }
         return copy;

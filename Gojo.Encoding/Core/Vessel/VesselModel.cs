@@ -36,6 +36,8 @@ public sealed class VesselPipe
     public bool Spare { get; set; }
     public bool Active { get; set; }
     public List<VesselGate>? Recruit { get; set; }
+    /// <summary>Optional V4 local kind bitmask (<c>null</c> = all local kinds).</summary>
+    public int? KindMask { get; set; }
 
     public VesselPipe(
         int a,
@@ -46,7 +48,8 @@ public sealed class VesselPipe
         bool neg,
         List<VesselGate> gates,
         bool spare,
-        List<VesselGate>? recruit)
+        List<VesselGate>? recruit,
+        int? kindMask = null)
     {
         A = a;
         B = b;
@@ -58,6 +61,7 @@ public sealed class VesselPipe
         Spare = spare;
         Active = !spare;
         Recruit = recruit;
+        KindMask = kindMask;
     }
 
     public VesselPipe Clone()
@@ -71,7 +75,8 @@ public sealed class VesselPipe
             Neg,
             [.. Gates],
             Spare,
-            Recruit is null ? null : [.. Recruit]);
+            Recruit is null ? null : [.. Recruit],
+            KindMask);
         copy.Active = Active;
         return copy;
     }
@@ -94,6 +99,10 @@ public sealed class VesselMark
     public int? Edge { get; set; }
     public int? PathCell { get; set; }
     public int Support { get; set; }
+    /// <summary>Optional V4 local kind selector on <see cref="Atom"/> (<c>n&lt;c&gt;#&lt;k&gt;</c>).</summary>
+    public int? AtomKind { get; set; }
+    /// <summary>Optional V4 local kind selector on <see cref="MarkAtom"/> (<c>n&lt;c&gt;#&lt;k&gt;</c>).</summary>
+    public int? ThresholdKind { get; set; }
 
     public VesselMark(
         VesselMarkKind kind,
@@ -103,7 +112,9 @@ public sealed class VesselMark
         int resolution = 0,
         int? edge = null,
         int? pathCell = null,
-        int support = VesselWords.AllMask)
+        int support = VesselWords.AllMask,
+        int? atomKind = null,
+        int? thresholdKind = null)
     {
         Kind = kind;
         Atom = atom;
@@ -113,6 +124,8 @@ public sealed class VesselMark
         Edge = edge;
         PathCell = pathCell;
         Support = support;
+        AtomKind = atomKind;
+        ThresholdKind = thresholdKind;
     }
 
     public int Stratum()
@@ -130,7 +143,7 @@ public sealed class VesselMark
         return 0;
     }
 
-    public VesselMark Clone() => new(Kind, Atom, MarkInt, MarkAtom, Resolution, Edge, PathCell, Support);
+    public VesselMark Clone() => new(Kind, Atom, MarkInt, MarkAtom, Resolution, Edge, PathCell, Support, AtomKind, ThresholdKind);
 }
 
 public readonly record struct VesselGoal(VesselRef Ref, int Want)
@@ -181,6 +194,10 @@ public sealed class VesselMachineState
     public int[] L { get; set; } = [];
     public int[] K { get; set; } = [];
     public int[] A { get; set; } = [];
+    /// <summary>V4 per-cell kind vectors (<c>null</c> on pure V3 scalar fast-path).</summary>
+    public int[][]? Vec { get; set; }
+    /// <summary>V4 per-cell ordered parcel lists (<c>null</c> on pure V3 scalar fast-path).</summary>
+    public List<VesselParcel>[]? Parcels { get; set; }
 
     public VesselMachineState Clone() => new()
     {
@@ -195,7 +212,9 @@ public sealed class VesselMachineState
         GWord = [.. GWord],
         L = [.. L],
         K = [.. K],
-        A = [.. A]
+        A = [.. A],
+        Vec = Vec is null ? null : Vec.Select(v => (int[])v.Clone()).ToArray(),
+        Parcels = Parcels is null ? null : Parcels.Select(l => new List<VesselParcel>(l)).ToArray()
     };
 }
 
@@ -275,121 +294,322 @@ public static partial class VesselParser
         return blocks;
     }
 
+    /// <summary>Parses a VESSEL-3 or VESSEL-4 program, throwing <see cref="FormatException"/> on malformed input
+    /// (preserving all V3 Core contracts). Prefer <see cref="TryParse"/> for non-throwing refusal-as-data parsing.</summary>
     public static VesselProgram Parse(string text)
+    {
+        var res = TryParse(text);
+        if (!res.Ok)
+            throw new FormatException(res.Refusals[0].Message ?? $"Malformed VESSEL program ({res.Refusals[0].Kind}).");
+        return res.Program!;
+    }
+
+    /// <summary>Non-throwing parser for VESSEL-3 and VESSEL-4 programs returning structured enum-coded refusals.</summary>
+    public static VesselParseResult TryParse(string text)
     {
         var ticks = 12;
         var machines = new List<VesselMachine>();
+        var refusals = new List<VesselStructuralRefusal>();
+        var lineNo = 0;
 
-        foreach (var rawLine in text.Split('\n'))
+        foreach (var rawLine in (text ?? "").Split('\n'))
         {
-            var raw = rawLine.TrimEnd('\r');
+            lineNo++;
+            var raw = rawLine.TrimEnd('\r').Split("//", 2)[0].Trim();
             var t = raw.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-            if (t.Length == 0 || t[0] == "V")
+            if (t.Length == 0)
                 continue;
 
             var h = t[0];
+            if (h == "V")
+            {
+                if (t.Length != 2 || (t[1] != "2" && t[1] != "3" && t[1] != "4"))
+                    refusals.Add(new VesselStructuralRefusal(null, lineNo, VesselStructuralRefusalKind.VersionTokenMismatch, Message: $"Unsupported version line: '{raw}'"));
+                continue;
+            }
+
             var m = machines.Count > 0 ? machines[^1] : null;
+            var mi = machines.Count - 1;
 
             if (h == "T")
             {
-                ticks = int.Parse(t[1]);
+                if (t.Length != 2 || !VesselText.TryParseNonNegative(t[1], out ticks))
+                    refusals.Add(new VesselStructuralRefusal(null, lineNo, VesselStructuralRefusalKind.Structural, Message: $"Bad horizon line: '{raw}'"));
                 continue;
             }
             if (h == "M")
             {
-                machines.Add(new VesselMachine(orient: t.Length > 1 && t[1] == "-" ? 0 : 1));
+                var orient = 1;
+                var kindCount = 1;
+                var ok = true;
+                for (var i = 1; i < t.Length; i++)
+                {
+                    var tok = t[i];
+                    if (tok == "-") orient = 0;
+                    else if (tok == "+") orient = 1;
+                    else if (tok.StartsWith('#') && VesselText.TryParseInt(tok[1..], out var k)) kindCount = k;
+                    else ok = false;
+                }
+                if (!ok || kindCount < 1 || kindCount > VesselLimits.MaxKinds)
+                {
+                    refusals.Add(new VesselStructuralRefusal(machines.Count, lineNo, VesselStructuralRefusalKind.InvalidKindCount, kindCount, VesselLimits.MaxKinds, $"Bad machine header: '{raw}'"));
+                    kindCount = kindCount < 1 ? 1 : kindCount > VesselLimits.MaxKinds ? VesselLimits.MaxKinds : kindCount;
+                }
+                machines.Add(new VesselMachine(orient) { KindCount = kindCount });
                 continue;
             }
             if (m is null)
-                throw new FormatException($"Line before machine declaration: {raw}");
+            {
+                refusals.Add(new VesselStructuralRefusal(null, lineNo, VesselStructuralRefusalKind.Structural, Message: $"Line before machine declaration: {raw}"));
+                continue;
+            }
 
             switch (h)
             {
                 case "C":
+                {
+                    var cellIdx = m.Cap.Count;
+                    if (t.Length < 2)
+                    {
+                        refusals.Add(new VesselStructuralRefusal(mi, cellIdx, VesselStructuralRefusalKind.Structural, Message: $"Bad cell line: '{raw}'"));
+                        break;
+                    }
                     if (t[1] == "*")
                     {
+                        if (t.Length != 2)
+                            refusals.Add(new VesselStructuralRefusal(mi, cellIdx, VesselStructuralRefusalKind.Structural, Message: $"Bad exterior cell line: '{raw}'"));
                         m.Cap.Add(null);
                         m.InitialN.Add(0);
                     }
                     else if (t[1] == "?")
                     {
-                        m.Proxy[m.Cap.Count] = VesselEndpoint.Unbound;
+                        if (t.Length != 2)
+                            refusals.Add(new VesselStructuralRefusal(mi, cellIdx, VesselStructuralRefusalKind.Structural, Message: $"Bad formal proxy line: '{raw}'"));
+                        m.Proxy[cellIdx] = VesselEndpoint.Unbound;
                         m.Cap.Add(0);
                         m.InitialN.Add(0);
                     }
                     else if (t[1].Contains('.'))
                     {
-                        var parts = t[1].Split('.');
-                        m.Proxy[m.Cap.Count] = new VesselEndpoint(int.Parse(parts[0]), int.Parse(parts[1]));
+                        if (!VesselText.TryParseEndpoint(t[1], out var ep, out var epWhy))
+                        {
+                            refusals.Add(new VesselStructuralRefusal(mi, cellIdx, VesselStructuralRefusalKind.Structural, Message: $"{epWhy} in '{raw}'"));
+                            m.Cap.Add(0);
+                            m.InitialN.Add(0);
+                            break;
+                        }
+                        m.Proxy[cellIdx] = ep;
                         m.Cap.Add(0);
                         m.InitialN.Add(0);
+                        if (t.Length == 3)
+                        {
+                            if (!VesselText.TryParseProxyKindMap(t[2], m.KindCount, out var pmap))
+                                refusals.Add(new VesselStructuralRefusal(mi, cellIdx, VesselStructuralRefusalKind.InvalidKindMap, Message: $"Bad proxy kind map '{t[2]}' in '{raw}'"));
+                            else
+                                m.ProxyKindMaps[cellIdx] = pmap;
+                        }
+                        else if (t.Length > 3)
+                        {
+                            refusals.Add(new VesselStructuralRefusal(mi, cellIdx, VesselStructuralRefusalKind.Structural, Message: $"Unexpected tokens in proxy line: '{raw}'"));
+                        }
+                    }
+                    else if (t.Length >= 4 && (t[2] == "F" || t[2] == "L"))
+                    {
+                        var disc = t[2] == "F" ? VesselCellDiscipline.Fifo : VesselCellDiscipline.Lifo;
+                        var listStr = string.Join(" ", t[3..]);
+                        if (!VesselText.TryParseNonNegative(t[1], out var cap)
+                            || !VesselText.TryParseParcelList(listStr, m.KindCount, out var parcels, out var hist))
+                        {
+                            refusals.Add(new VesselStructuralRefusal(mi, cellIdx, VesselStructuralRefusalKind.InvalidParcelList, Message: $"Bad ordered parcel list in '{raw}'"));
+                            m.Cap.Add(0);
+                            m.InitialN.Add(0);
+                            break;
+                        }
+                        if (parcels.Count > cap)
+                        {
+                            refusals.Add(new VesselStructuralRefusal(mi, cellIdx, VesselStructuralRefusalKind.InvalidParcelList, parcels.Count, cap, $"Parcel count outside capacity in '{raw}'"));
+                            m.Cap.Add(cap);
+                            m.InitialN.Add(0);
+                            break;
+                        }
+                        m.Cap.Add(cap);
+                        m.InitialN.Add(parcels.Count);
+                        m.CellDisciplines[cellIdx] = disc;
+                        m.InitialParcels[cellIdx] = parcels;
+                        m.InitialVec[cellIdx] = hist;
+                    }
+                    else if (t.Length == 3)
+                    {
+                        if (!VesselText.TryParseNonNegative(t[1], out var cap))
+                        {
+                            refusals.Add(new VesselStructuralRefusal(mi, cellIdx, VesselStructuralRefusalKind.Structural, Message: $"Bad cell capacity in '{raw}'"));
+                            m.Cap.Add(0);
+                            m.InitialN.Add(0);
+                            break;
+                        }
+                        if (t[2].Contains(','))
+                        {
+                            if (m.KindCount == 1)
+                            {
+                                refusals.Add(new VesselStructuralRefusal(mi, cellIdx, VesselStructuralRefusalKind.InvalidInitialVector, Message: $"Vector stock on K=1 machine in '{raw}'"));
+                                m.Cap.Add(cap);
+                                m.InitialN.Add(0);
+                                break;
+                            }
+                            var parts = t[2].Split(',');
+                            if (parts.Length != m.KindCount)
+                            {
+                                refusals.Add(new VesselStructuralRefusal(mi, cellIdx, VesselStructuralRefusalKind.InvalidInitialVector, parts.Length, m.KindCount, $"Wrong vector arity in '{raw}'"));
+                                m.Cap.Add(cap);
+                                m.InitialN.Add(0);
+                                break;
+                            }
+                            var vec = new int[m.KindCount];
+                            var vecOk = true;
+                            long total = 0;
+                            for (var k = 0; k < m.KindCount; k++)
+                            {
+                                if (!VesselText.TryParseNonNegative(parts[k].Trim(), out var v)) { vecOk = false; break; }
+                                vec[k] = v;
+                                total += v;
+                            }
+                            if (!vecOk || total > cap)
+                            {
+                                var detail = total > int.MaxValue ? int.MaxValue : (int)total;
+                                refusals.Add(new VesselStructuralRefusal(mi, cellIdx, VesselStructuralRefusalKind.InvalidInitialVector, detail, cap, $"Vector count outside capacity in '{raw}'"));
+                                m.Cap.Add(cap);
+                                m.InitialN.Add(0);
+                                break;
+                            }
+                            m.Cap.Add(cap);
+                            m.InitialN.Add((int)total);
+                            m.InitialVec[cellIdx] = vec;
+                        }
+                        else
+                        {
+                            if (m.KindCount >= 2)
+                            {
+                                refusals.Add(new VesselStructuralRefusal(mi, cellIdx, VesselStructuralRefusalKind.InvalidInitialVector, Message: $"Bare scalar stock on K={m.KindCount} machine in '{raw}'"));
+                                m.Cap.Add(cap);
+                                m.InitialN.Add(0);
+                                break;
+                            }
+                            if (!VesselText.TryParseInt(t[2], out var initN) || initN < 0 || initN > cap)
+                            {
+                                refusals.Add(new VesselStructuralRefusal(mi, cellIdx, VesselStructuralRefusalKind.Structural, Message: $"Count outside capacity: {raw}"));
+                                m.Cap.Add(cap);
+                                m.InitialN.Add(0);
+                                break;
+                            }
+                            m.Cap.Add(cap);
+                            m.InitialN.Add(initN);
+                        }
                     }
                     else
                     {
-                        var cap = int.Parse(t[1]);
-                        var initN = int.Parse(t[2]);
-                        if (initN < 0 || initN > cap)
-                            throw new FormatException($"Count outside capacity: {raw}");
-                        m.Cap.Add(cap);
-                        m.InitialN.Add(initN);
+                        refusals.Add(new VesselStructuralRefusal(mi, cellIdx, VesselStructuralRefusalKind.Structural, Message: $"Bad cell line: '{raw}'"));
                     }
                     break;
+                }
 
                 case "J":
-                    m.Pins.Add((int.Parse(t[1]), int.Parse(t[2])));
+                    if (t.Length != 3 || !VesselText.TryParseNonNegative(t[1], out var ja) || !VesselText.TryParseNonNegative(t[2], out var jb))
+                        refusals.Add(new VesselStructuralRefusal(mi, lineNo, VesselStructuralRefusalKind.Structural, Message: $"Bad pin line: '{raw}'"));
+                    else
+                        m.Pins.Add((ja, jb));
                     break;
 
                 case "P":
                 case "P~":
                 {
-                    if (!VesselText.TryParsePipe(t[1..], spare: h == "P~", out var pipe, out var why))
-                        throw new FormatException($"{why} in '{raw}'.");
-                    m.Pipes.Add(pipe!);
+                    if (!VesselText.TryParsePipe(t[1..], spare: h == "P~", out var pipe, out var why, out var rk, m.KindCount))
+                    {
+                        refusals.Add(new VesselStructuralRefusal(mi, m.Pipes.Count, rk, Message: $"{why} in '{raw}'."));
+                    }
+                    else
+                    {
+                        m.Pipes.Add(pipe!);
+                    }
                     break;
                 }
 
                 case "L":
                 {
-                    if (!VesselText.TryParseLandmark(t[1..], out var lm, out var why))
-                        throw new FormatException($"{why} in '{raw}'.");
-                    m.Marks.Add(lm!);
+                    if (!VesselText.TryParseLandmark(t[1..], out var lm, out var why, out var rk, m.KindCount))
+                    {
+                        refusals.Add(new VesselStructuralRefusal(mi, m.Marks.Count, rk, Message: $"{why} in '{raw}'."));
+                    }
+                    else
+                    {
+                        m.Marks.Add(lm!);
+                    }
                     break;
                 }
 
                 case "A":
                 {
-                    var th = t.Length > 4 ? int.Parse(t[4]) : 1;
-                    if (th is not (1 or 2))
-                        throw new FormatException($"Join threshold must be 1 (exact) or 2 (detection) in '{raw}'.");
-                    m.Joins.Add(new VesselJoin(ParseRef(t[1]), ParseRef(t[2]), ParseRef(t[3]), th));
+                    if (t.Length is < 4 or > 5
+                        || !VesselText.TryParseRef(t[1], out var r0, out _)
+                        || !VesselText.TryParseRef(t[2], out var r1, out _)
+                        || !VesselText.TryParseRef(t[3], out var r2, out _))
+                    {
+                        refusals.Add(new VesselStructuralRefusal(mi, lineNo, VesselStructuralRefusalKind.Structural, Message: $"Bad join line: '{raw}'"));
+                        break;
+                    }
+                    var th = 1;
+                    if (t.Length == 5 && (!VesselText.TryParseInt(t[4], out th) || th is not (1 or 2)))
+                    {
+                        refusals.Add(new VesselStructuralRefusal(mi, lineNo, VesselStructuralRefusalKind.Structural, Message: $"Join threshold must be 1 (exact) or 2 (detection) in '{raw}'."));
+                        break;
+                    }
+                    m.Joins.Add(new VesselJoin(r0, r1, r2, th));
                     break;
                 }
 
                 case "G":
-                    m.Goals.Add(new VesselGoal(ParseRef(t[1]), VesselWords.ParseSet(t[2])));
+                    if (t.Length != 3 || !VesselText.TryParseRef(t[1], out var gRef, out _) || !VesselText.TryParseSet(t[2], out var gWant, out _))
+                        refusals.Add(new VesselStructuralRefusal(mi, lineNo, VesselStructuralRefusalKind.Structural, Message: $"Bad goal line: '{raw}'"));
+                    else
+                        m.Goals.Add(new VesselGoal(gRef, gWant));
                     break;
 
                 case "O":
-                    m.Port = [.. t[1..].Select(ParsePortItem)];
+                {
+                    var ports = new List<VesselRef>(t.Length - 1);
+                    var okPort = true;
+                    for (var i = 1; i < t.Length; i++)
+                    {
+                        if (!VesselText.TryParsePortItem(t[i], out var pr, out var pWhy))
+                        {
+                            refusals.Add(new VesselStructuralRefusal(mi, lineNo, VesselStructuralRefusalKind.Structural, Message: $"{pWhy} in '{raw}'"));
+                            okPort = false;
+                            break;
+                        }
+                        ports.Add(pr);
+                    }
+                    if (okPort) m.Port = ports;
                     break;
+                }
 
                 case "K":
                 {
-                    if (t[1] == "?")
-                    {
-                        m.Sockets.Add(VesselEndpoint.Unbound);
-                        break;
-                    }
-                    var parts = t[1].Split('.');
-                    m.Sockets.Add(new VesselEndpoint(int.Parse(parts[0]), int.Parse(parts[1])));
+                    string? sWhy = null;
+                    if (t.Length != 2 || !VesselText.TryParseEndpoint(t[1], out var sep, out sWhy))
+                        refusals.Add(new VesselStructuralRefusal(mi, lineNo, VesselStructuralRefusalKind.Structural, Message: $"{sWhy ?? "Bad socket"} in '{raw}'"));
+                    else
+                        m.Sockets.Add(sep);
                     break;
                 }
 
                 default:
-                    throw new FormatException($"Unknown line: {raw}");
+                    refusals.Add(new VesselStructuralRefusal(mi, lineNo, VesselStructuralRefusalKind.Structural, Message: $"Unknown line: {raw}"));
+                    break;
             }
         }
 
-        return new VesselProgram(ticks, machines);
+        if (refusals.Count == 0 && machines.Any(m => !m.IsPlainV3))
+            refusals.AddRange(VesselMachine.ValidateWorld(machines));
+
+        return new VesselParseResult(refusals.Count == 0 ? new VesselProgram(ticks, machines) : null, refusals);
     }
 }

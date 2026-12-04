@@ -62,10 +62,19 @@ public sealed record VesselPressureTrace(
     int? RefusedTick,
     int WorldRefusalCount,
     int OpenSlotSkipCount,
-    int DanglingProxyCellCount);
+    int DanglingProxyCellCount)
+{
+    public IReadOnlyList<VesselTypedAcceptedTransfer> TypedTransfers { get; init; } = [];
+    public IReadOnlyList<VesselUnitTransfer> UnitTransfers { get; init; } = [];
+    public IReadOnlyList<VesselTypedPressureDetail> TypedDetails { get; init; } = [];
+    public IReadOnlyList<VesselIdPressureDetail> IdentityDetails { get; init; } = [];
+    public IReadOnlyList<VesselTickSnapshot> Snapshots { get; init; } = [];
+    public IReadOnlyList<VesselStructuralRefusal> StructuralRefusals { get; init; } = [];
+    public bool QuantumWorkCapped { get; init; }
+}
 
 /// <summary>Read-only structured pressure and accepted-transfer sampler over a cloned
-/// <see cref="VesselWorld"/>. Leaves all caller machines untouched and never parses refusal text.</summary>
+/// <see cref="VesselWorld"/> (unified V3 + V4). Leaves all caller machines untouched and never parses refusal text.</summary>
 public static class VesselPressureRead
 {
     private readonly record struct PrePipeInfo(
@@ -76,6 +85,7 @@ public static class VesselPressureRead
         int? SrcGid,
         int? DstGid,
         int? DstStartRoom,
+        int SrcEffectiveMask,
         int? FailGateIndex,
         VesselGate? FailGate,
         int? FailGateSupport,
@@ -89,10 +99,11 @@ public static class VesselPressureRead
     public static VesselPressureTrace Record(
         IReadOnlyList<VesselMachine> machines,
         int ticks,
-        IReadOnlyList<VesselTimedEdit>? edits = null)
+        IReadOnlyList<VesselTimedEdit>? edits = null,
+        bool forceGeneral = false)
     {
         var all = edits ?? [];
-        var worldRevision = VesselProject.WorldRevisionOf(machines, ticks, all);
+        var worldRevision = VesselProject.WorldRevisionOf(machines, ticks >= 0 ? ticks : 0, all);
 
         if (ticks < 0)
         {
@@ -102,6 +113,22 @@ public static class VesselPressureRead
         }
 
         var copy = machines.Select(m => m.Clone()).ToList();
+        var useGeneral = forceGeneral || copy.Any(m => !m.IsPlainV3);
+
+        if (useGeneral)
+        {
+            var initIssues = VesselMachine.ValidateWorld(copy);
+            if (initIssues.Count > 0)
+            {
+                return new VesselPressureTrace(
+                    [], [], ticks, worldRevision,
+                    VesselTraceRefusalKind.None, null, null, 0, 0, 0)
+                {
+                    StructuralRefusals = initIssues
+                };
+            }
+        }
+
         for (var i = 0; i < all.Count; i++)
         {
             var te = all[i];
@@ -126,7 +153,7 @@ public static class VesselPressureRead
                 var te = all[i];
                 if (te.AtTick != tick)
                     continue;
-                if (!VesselEdits.TryApply(copy[te.MachineIndex], te.Edit, out _))
+                if (!VesselEdits.TryApply(copy[te.MachineIndex], te.Edit, out _, out _, scope: copy, machineIndex: te.MachineIndex))
                     return i;
             }
             return null;
@@ -139,16 +166,25 @@ public static class VesselPressureRead
                 VesselTraceRefusalKind.EditRefused, bad0, 0, 0, 0, 0);
         }
 
-        var world = new VesselWorld(copy);
+        var world = new VesselWorld(copy, forceGeneral);
         world.Init();
 
         var events = new List<VesselPressure>();
         var transfers = new List<VesselAcceptedTransfer>();
+        var typedTransfers = new List<VesselTypedAcceptedTransfer>();
+        var unitTransfers = new List<VesselUnitTransfer>();
+        var typedDetails = new List<VesselTypedPressureDetail>();
+        var idDetails = new List<VesselIdPressureDetail>();
+        var snapshots = new List<VesselTickSnapshot>(ticks + 1);
         var seenWorldRefusals = new HashSet<RefusalKey>();
         var seenOpenSkips = new HashSet<RefusalKey>();
         var seenDanglingCells = new HashSet<RefusalKey>();
+        var seenStructRefusals = new HashSet<VesselStructuralRefusal>();
+        var allStructRefusals = new List<VesselStructuralRefusal>();
+        var anyQuantumCapped = false;
 
-        CollectSkipEvents(world, 0, events, seenWorldRefusals, seenOpenSkips, seenDanglingCells);
+        snapshots.Add(CaptureSnapshot(0, world, copy));
+        CollectSkipEvents(world, 0, events, seenWorldRefusals, seenOpenSkips, seenDanglingCells, seenStructRefusals, allStructRefusals);
         CollectJoinContradictions(copy, 0, events);
 
         for (var t = 1; t <= ticks; t++)
@@ -158,16 +194,25 @@ public static class VesselPressureRead
                 return new VesselPressureTrace(
                     events, transfers, ticks, worldRevision,
                     VesselTraceRefusalKind.EditRefused, badT, t,
-                    seenWorldRefusals.Count, seenOpenSkips.Count, seenDanglingCells.Count);
+                    seenWorldRefusals.Count, seenOpenSkips.Count, seenDanglingCells.Count)
+                {
+                    TypedTransfers = typedTransfers,
+                    UnitTransfers = unitTransfers,
+                    TypedDetails = typedDetails,
+                    IdentityDetails = idDetails,
+                    Snapshots = snapshots,
+                    StructuralRefusals = allStructRefusals,
+                    QuantumWorkCapped = anyQuantumCapped
+                };
             }
 
-            // Snapshot pre-tick state BEFORE world.Tick() mutates N, F, T, B, D, or calls Gather().
-            // Step 1 of VesselWorld.Tick() only flips p.Active for triggered spares and never mutates m.State.
             var n0 = new int[world.Cells.Count];
+            var n0Vec = new int[world.Cells.Count][];
             var caps = new int?[world.Cells.Count];
             for (var g = 0; g < world.Cells.Count; g++)
             {
                 n0[g] = world.Count(g);
+                n0Vec[g] = (int[])world.CountVec(g).Clone();
                 caps[g] = world.CapOf(g);
             }
 
@@ -212,7 +257,7 @@ public static class VesselPressureRead
                     if (!effectiveActive || skipped)
                     {
                         pre[mi][k] = new PrePipeInfo(
-                            effectiveActive, skipped, false, 0, null, null, null,
+                            effectiveActive, skipped, false, 0, null, null, null, 0,
                             null, null, null, false,
                             failRecruitIdx, failRecruitGate, failRecruitSupport);
                         continue;
@@ -243,11 +288,25 @@ public static class VesselPressureRead
                     int? srcGid = null;
                     int? dstGid = null;
                     int? dstRoom = null;
+                    var srcEffMask = m.GetPipeMask(k);
                     if (gated && step != 0)
                     {
                         var (a, b) = VesselMachine.Ends(p, step);
-                        srcGid = m.GlobalCell(a);
-                        dstGid = m.GlobalCell(b);
+                        if (world.UseGeneralExecutor)
+                        {
+                            var dir = VesselWorld.CompilePipeDirection(copy, mi, k, a, b, world.Gid);
+                            if (dir.Valid && dir.SrcGid >= 0 && dir.DstGid >= 0)
+                            {
+                                srcGid = dir.SrcGid;
+                                dstGid = dir.DstGid;
+                                srcEffMask = dir.SrcEffectiveMask;
+                            }
+                        }
+                        else
+                        {
+                            srcGid = m.GlobalCell(a);
+                            dstGid = m.GlobalCell(b);
+                        }
                         if (srcGid is int sg)
                             outgoingMoves[sg]++;
                         if (dstGid is int dg)
@@ -260,7 +319,7 @@ public static class VesselPressureRead
 
                     pre[mi][k] = new PrePipeInfo(
                         effectiveActive, skipped, gated, step,
-                        srcGid, dstGid, dstRoom,
+                        srcGid, dstGid, dstRoom, srcEffMask,
                         failIdx, failGate, failSupport, failFormalSocket,
                         null, null, null);
                 }
@@ -268,7 +327,31 @@ public static class VesselPressureRead
 
             world.Tick();
 
-            CollectSkipEvents(world, t, events, seenWorldRefusals, seenOpenSkips, seenDanglingCells);
+            if (world.LastTick is { } lt)
+            {
+                typedTransfers.AddRange(lt.AggregatedTypedTransfers);
+                unitTransfers.AddRange(lt.UnitTransfers);
+                idDetails.AddRange(lt.IdentityDetails);
+                if (lt.QuantumWorkCapped)
+                {
+                    anyQuantumCapped = true;
+                    typedDetails.Add(new VesselTypedPressureDetail(t, -1, null, VesselTypedPressureKind.QuantumWorkCapped, 0, null, null, null, null));
+                }
+            }
+
+            CollectSkipEvents(world, t, events, seenWorldRefusals, seenOpenSkips, seenDanglingCells, seenStructRefusals, allStructRefusals);
+
+            var headOrOrderBlockedPipes = new HashSet<(int Mi, int K)>();
+            if (world.LastTick is { } lt2)
+            {
+                foreach (var d in lt2.IdentityDetails)
+                    if (d.Kind is VesselIdPressureKind.HeadBlocked or VesselIdPressureKind.OrderHeld or VesselIdPressureKind.BlockedByOrder && d.Pipe is int dp)
+                        headOrOrderBlockedPipes.Add((d.Machine, dp));
+            }
+
+            var v3ArrOrd = new Dictionary<(int Dm, int Dc), int>();
+            var v3ExtOrd = new Dictionary<(int Sm, int Sc), int>();
+            var v3TickUnits = 0;
 
             for (var mi = 0; mi < copy.Count; mi++)
             {
@@ -339,9 +422,38 @@ public static class VesselPressureRead
                             t, mi, k, kind, st.B[k],
                             dstMi, dstCi, info.DstStartRoom,
                             null, null, null, null, null, null, null));
+
+                        if (world.UseGeneralExecutor && info.DstGid is int dgTyped)
+                        {
+                            var (dm, dc) = world.Cells[dgTyped];
+                            if (copy[dm].KindCount >= 2)
+                            {
+                                var (a, b) = VesselMachine.Ends(p, info.Step);
+                                var dir = VesselWorld.CompilePipeDirection(copy, mi, k, a, b, world.Gid);
+                                var myDstMask = 0;
+                                if (dir.Valid)
+                                    for (var sk = 0; sk < dir.DstKindOf.Length; sk++)
+                                        if (((dir.SrcEffectiveMask >> sk) & 1) != 0 && dir.DstKindOf[sk] >= 0)
+                                            myDstMask |= 1 << dir.DstKindOf[sk];
+                                var otherKindsMask = 0;
+                                for (var dk = 0; dk < n0Vec[dgTyped].Length; dk++)
+                                    if (((myDstMask >> dk) & 1) == 0 && n0Vec[dgTyped][dk] > 0)
+                                        otherKindsMask |= 1 << dk;
+                                if (world.LastTick is not null && world.LastTick.AcceptedIntoCellByKind.TryGetValue(dgTyped, out var accByK))
+                                    for (var dk = 0; dk < accByK.Length; dk++)
+                                        if (((myDstMask >> dk) & 1) == 0 && accByK[dk] > 0)
+                                            otherKindsMask |= 1 << dk;
+                                if (otherKindsMask != 0)
+                                {
+                                    typedDetails.Add(new VesselTypedPressureDetail(
+                                        t, mi, k, VesselTypedPressureKind.RoomTakenByOtherKind, st.B[k],
+                                        dm, dc, myDstMask, otherKindsMask));
+                                }
+                            }
+                        }
                     }
 
-                    if (st.D[k] > 0)
+                    if (st.D[k] > 0 && !headOrOrderBlockedPipes.Contains((mi, k)))
                     {
                         int? srcMi = null;
                         int? srcCi = null;
@@ -358,6 +470,23 @@ public static class VesselPressureRead
                             t, mi, k, kind, st.D[k],
                             srcMi, srcCi, null,
                             null, null, null, null, null, null, null));
+
+                        if (world.UseGeneralExecutor && info.SrcGid is int sgTyped && n0Vec[sgTyped].Length >= 2)
+                        {
+                            var maskedTotal = 0;
+                            var otherMask = 0;
+                            for (var sk = 0; sk < n0Vec[sgTyped].Length; sk++)
+                            {
+                                if (((info.SrcEffectiveMask >> sk) & 1) != 0) maskedTotal += n0Vec[sgTyped][sk];
+                                else if (n0Vec[sgTyped][sk] > 0) otherMask |= 1 << sk;
+                            }
+                            if (maskedTotal == 0 && otherMask != 0)
+                            {
+                                typedDetails.Add(new VesselTypedPressureDetail(
+                                    t, mi, k, VesselTypedPressureKind.KindAbsentAtSource, st.D[k],
+                                    srcMi, srcCi, info.SrcEffectiveMask, otherMask));
+                            }
+                        }
                     }
 
                     if (st.F[k] != 0 && info.SrcGid is int sGid && info.DstGid is int dGid)
@@ -367,17 +496,95 @@ public static class VesselPressureRead
                         var amt = st.F[k] < 0 ? -st.F[k] : st.F[k];
                         transfers.Add(new VesselAcceptedTransfer(
                             t, mi, k, srcM, srcC, dstM, dstC, st.F[k], amt));
+
+                        // Populate matching V4 TypedTransfers + anonymous UnitTransfers on pure V3 fast-path
+                        // (capped at MaxQuantumWorkPerTick per tick to bound allocation on large scalar widths).
+                        if (!world.UseGeneralExecutor)
+                        {
+                            typedTransfers.Add(new VesselTypedAcceptedTransfer(
+                                t, mi, k, srcM, srcC, 0, dstM, dstC, 0, st.F[k], amt, Coarsened: false));
+                            var stepSign = st.F[k] > 0 ? 1 : -1;
+                            var remainingBudget = VesselLimits.MaxQuantumWorkPerTick - v3TickUnits;
+                            var emitUnits = amt <= remainingBudget ? amt : (remainingBudget > 0 ? remainingBudget : 0);
+                            if (emitUnits < amt)
+                            {
+                                anyQuantumCapped = true;
+                                typedDetails.Add(new VesselTypedPressureDetail(t, mi, k, VesselTypedPressureKind.QuantumWorkCapped, amt - emitUnits, null, null, null, null));
+                            }
+                            for (var u = 0; u < emitUnits; u++)
+                            {
+                                var aKey = (dstM, dstC);
+                                v3ArrOrd.TryGetValue(aKey, out var ao);
+                                v3ArrOrd[aKey] = ao + 1;
+                                var eKey = (srcM, srcC);
+                                v3ExtOrd.TryGetValue(eKey, out var eo);
+                                v3ExtOrd[eKey] = eo + 1;
+                                unitTransfers.Add(new VesselUnitTransfer(
+                                    t, mi, k, srcM, srcC, 0, dstM, dstC, 0, stepSign,
+                                    0, 0, ao, Coarsened: false, IdErased: false, ExitOrdinal: eo));
+                                v3TickUnits++;
+                            }
+                        }
                     }
                 }
             }
 
             CollectJoinContradictions(copy, t, events);
+            snapshots.Add(CaptureSnapshot(t, world, copy));
         }
 
         return new VesselPressureTrace(
             events, transfers, ticks, worldRevision,
             VesselTraceRefusalKind.None, null, null,
-            seenWorldRefusals.Count, seenOpenSkips.Count, seenDanglingCells.Count);
+            seenWorldRefusals.Count, seenOpenSkips.Count, seenDanglingCells.Count)
+        {
+            TypedTransfers = typedTransfers,
+            UnitTransfers = unitTransfers,
+            TypedDetails = typedDetails,
+            IdentityDetails = idDetails,
+            Snapshots = snapshots,
+            StructuralRefusals = allStructRefusals,
+            QuantumWorkCapped = anyQuantumCapped
+        };
+    }
+
+    private static VesselTickSnapshot CaptureSnapshot(int tick, VesselWorld world, IReadOnlyList<VesselMachine> copy)
+    {
+        var states = new List<VesselMachineState>(copy.Count);
+        var jumps = new List<int>(copy.Count);
+        var topos = new List<VesselMachineTopology>(copy.Count);
+
+        for (var mi = 0; mi < copy.Count; mi++)
+        {
+            var m = copy[mi];
+            states.Add(m.State!.Clone());
+            jumps.Add(m.Jumps);
+
+            var resolved = new Dictionary<int, (int OwnerMachine, int OwnerCell)?>();
+            foreach (var (ci, ep) in m.Proxy)
+            {
+                if (!ep.Formal && world.Gid.TryGetValue((mi, ci), out var gid) && gid is int g)
+                    resolved[ci] = world.Cells[g];
+                else
+                    resolved[ci] = null;
+            }
+            var discs = new VesselCellDiscipline[m.Cap.Count];
+            for (var ci = 0; ci < m.Cap.Count; ci++)
+                discs[ci] = m.GetDiscipline(ci);
+
+            topos.Add(new VesselMachineTopology(
+                m.KindCount,
+                [.. m.Cap],
+                new Dictionary<int, VesselEndpoint>(m.Proxy),
+                resolved,
+                m.ProxyKindMaps.ToDictionary(kv => kv.Key, kv => (int[])kv.Value.Clone()),
+                discs,
+                m.Marks.Count,
+                m.Goals.Count,
+                [.. m.Sockets]));
+        }
+
+        return new VesselTickSnapshot(tick, states, jumps, topos);
     }
 
     private static void CollectJoinContradictions(
@@ -407,8 +614,13 @@ public static class VesselPressureRead
         List<VesselPressure> events,
         HashSet<RefusalKey> seenWorldRefusals,
         HashSet<RefusalKey> seenOpenSkips,
-        HashSet<RefusalKey> seenDanglingCells)
+        HashSet<RefusalKey> seenDanglingCells,
+        HashSet<VesselStructuralRefusal> seenStructRefusals,
+        List<VesselStructuralRefusal> allStructRefusals)
     {
+        foreach (var sr in world.StructuralRefusals)
+            if (seenStructRefusals.Add(sr))
+                allStructRefusals.Add(sr);
         for (var mi = 0; mi < world.Machines.Count; mi++)
         {
             var m = world.Machines[mi];

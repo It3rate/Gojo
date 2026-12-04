@@ -39,7 +39,9 @@ public enum VesselBreakKind
     ProtectedDeviation,
     Rupture,
     ExteriorLoss,
-    PersistentDamage
+    PersistentDamage,
+    Contamination,
+    IdentitySwap
 }
 
 /// <summary>One concrete collateral event witnessed on a body site during a driven run.</summary>

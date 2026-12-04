@@ -19,50 +19,288 @@ public static partial class VesselEdits
     /// When the machine already runs in a world, its live state and the world's cell
     /// resolution are extended to cover new cells, pipes, landmarks, goals, joins and
     /// sockets, keeping rotor positions.</summary>
-    public static bool TryApply(VesselMachine m, string edit, out string? refusal)
+    public static bool TryApply(VesselMachine m, string edit, out string? refusal) =>
+        TryApply(m, edit, out refusal, out _, scope: null, machineIndex: -1);
+
+    /// <summary>Applies one V3/V4 edit atomically with full cross-machine scope validation and rollback.
+    /// Returns false with both human-readable <paramref name="refusal"/> and enum-coded
+    /// <paramref name="structuredRefusal"/> while leaving the machine completely unchanged.</summary>
+    public static bool TryApply(
+        VesselMachine m,
+        string edit,
+        out string? refusal,
+        out VesselStructuralRefusalKind structuredRefusal,
+        IReadOnlyList<VesselMachine>? scope = null,
+        int machineIndex = -1)
     {
         refusal = null;
+        structuredRefusal = VesselStructuralRefusalKind.None;
         if (m is null)
         {
             refusal = "no machine";
+            structuredRefusal = VesselStructuralRefusalKind.Structural;
             return false;
         }
         var tokens = (edit ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         if (tokens.Length == 0)
         {
             refusal = "empty edit";
+            structuredRefusal = VesselStructuralRefusalKind.Structural;
             return false;
+        }
+
+        var op = tokens[0];
+        var args = tokens[1..];
+        IReadOnlyList<VesselMachine> allMachines = m.World is not null ? m.World.Machines : (scope ?? [m]);
+        var myIdx = m.World is not null
+            ? m.MachineIndex
+            : (scope is not null && machineIndex >= 0 && machineIndex < scope.Count ? machineIndex : 0);
+        var isV4Context = allMachines.Any(x => !x.IsPlainV3)
+            || op == "mask"
+            || args.Any(a => a.Contains('#') || a.Contains(',') || a.Contains('['));
+
+        // V4 pre-checks BEFORE mutating
+        if (op == "fill" && args.Length >= 1 && VesselText.TryParseNonNegative(args[0], out var fci) && fci < m.Cap.Count)
+        {
+            if (m.GetDiscipline(fci) != VesselCellDiscipline.Bag)
+            {
+                refusal = $"cell {fci} is ordered; scalar/vector fill is refused";
+                structuredRefusal = VesselStructuralRefusalKind.OrderedFillRefused;
+                return false;
+            }
+        }
+        else if (op == "cap" && args.Length == 2
+            && VesselText.TryParseNonNegative(args[0], out var cci) && cci < m.Cap.Count
+            && VesselText.TryParseNonNegative(args[1], out var newCap)
+            && m.GetDiscipline(cci) != VesselCellDiscipline.Bag)
+        {
+            var liveLen = m.State?.Parcels is not null && cci < m.State.Parcels.Length
+                ? m.State.Parcels[cci].Count
+                : m.GetInitialParcels(cci).Count;
+            if (newCap < liveLen || newCap < m.GetInitialParcels(cci).Count)
+            {
+                refusal = $"capacity {newCap} is below ordered queue length {liveLen}";
+                structuredRefusal = VesselStructuralRefusalKind.CapBelowQueueLength;
+                return false;
+            }
+        }
+        else if (op == "cost" && args.Length == 2
+            && VesselText.TryParseNonNegative(args[0], out var cpk) && cpk < m.Pipes.Count
+            && VesselText.TryParseInt(args[1], out var newCost) && newCost != 1)
+        {
+            var cp = m.Pipes[cpk];
+            if (VesselMachine.IsOrderedEndpoint(allMachines, myIdx, cp.A) || VesselMachine.IsOrderedEndpoint(allMachines, myIdx, cp.B))
+            {
+                refusal = "pipes touching ordered cells require unit cost (1:1)";
+                structuredRefusal = VesselStructuralRefusalKind.UnsupportedIdentityCost;
+                return false;
+            }
+            if (m.KindCount >= 2)
+            {
+                refusal = "multi-kind pipes require unit cost (1:1)";
+                structuredRefusal = VesselStructuralRefusalKind.UnsupportedTypedCost;
+                return false;
+            }
+        }
+
+        // Snapshot machine + live state for atomic rollback on V4 post-checks
+        var snapTemplate = isV4Context ? m.Clone() : null;
+        var snapState = isV4Context ? m.State?.Clone() : null;
+
+        void Rollback()
+        {
+            if (snapTemplate is null) return;
+            m.Orient = snapTemplate.Orient;
+            m.KindCount = snapTemplate.KindCount;
+            m.Cap = snapTemplate.Cap;
+            m.InitialN = snapTemplate.InitialN;
+            m.Proxy = snapTemplate.Proxy;
+            m.InitialVec = snapTemplate.InitialVec;
+            m.CellDisciplines = snapTemplate.CellDisciplines;
+            m.InitialParcels = snapTemplate.InitialParcels;
+            m.ProxyKindMaps = snapTemplate.ProxyKindMaps;
+            m.Pins = snapTemplate.Pins;
+            m.Pipes = snapTemplate.Pipes;
+            m.Marks = snapTemplate.Marks;
+            m.Goals = snapTemplate.Goals;
+            m.Joins = snapTemplate.Joins;
+            m.Port = snapTemplate.Port;
+            m.Sockets = snapTemplate.Sockets;
+            m.State = snapState;
         }
 
         Action? commit;
         try
         {
-            commit = Plan(m, tokens[0], tokens[1..], out refusal);
+            commit = Plan(m, op, args, allMachines, myIdx, out refusal, out structuredRefusal);
         }
         catch (Exception ex) when (ex is FormatException or ArgumentException or IndexOutOfRangeException or KeyNotFoundException or OverflowException)
         {
-            // A planning fault never reaches the machine: nothing has been changed yet.
             commit = null;
             refusal = $"malformed edit: {ex.Message}";
+            structuredRefusal = VesselStructuralRefusalKind.Structural;
         }
         if (commit is null)
         {
             refusal ??= "refused";
+            if (structuredRefusal == VesselStructuralRefusalKind.None)
+                structuredRefusal = VesselStructuralRefusalKind.Structural;
             return false;
         }
 
         var prevMarks = m.Marks.Count;
         var prevJoins = m.Joins.Count;
         var prevSockets = m.Sockets.Count;
+        var prevCells = m.Cap.Count;
         int? pluggedSocket = null;
-        if (tokens[0] == "plug" && tokens.Length == 3 && !tokens[1].StartsWith('c'))
+        if (op == "plug" && args.Length == 2 && !args[0].StartsWith('c'))
         {
-            var body = tokens[1].StartsWith('K') ? tokens[1][1..] : tokens[1];
+            var body = args[0].StartsWith('K') ? args[0][1..] : args[0];
             if (VesselText.TryParseNonNegative(body, out var sj))
                 pluggedSocket = sj;
         }
 
         commit();
+
+        // Prospective cross-machine V4 validation & rollback
+        if (isV4Context)
+        {
+            bool ValidateBoundProxyCell(int proxyCell, VesselEndpoint ep)
+            {
+                if (ep.Formal)
+                {
+                    m.ProxyKindMaps.Remove(proxyCell);
+                    return true;
+                }
+                if (ep.Peer == myIdx || ep.Peer < 0 || ep.Peer >= allMachines.Count) return false;
+                var peer = allMachines[ep.Peer];
+                if (ep.Lane < 0 || ep.Lane >= peer.Port.Count || peer.Port[ep.Lane].Kind != VesselRefKind.Cell)
+                    return false;
+                var taking = m.Pipes.Any(p => p.A == proxyCell || p.B == proxyCell);
+                if (CheckLiveTakerContention(allMachines, myIdx, ep, prospectiveTaking: taking) is not null)
+                    return false;
+                int[]? explicitMap = m.ProxyKindMaps.TryGetValue(proxyCell, out var em) ? em : null;
+                if (!VesselStitch.TryClassifyKindMap(m.KindCount, peer.KindCount, explicitMap, out _, out var rmap))
+                    return false;
+                if (m.KindCount > 1 || peer.KindCount > 1 || explicitMap is not null)
+                    m.ProxyKindMaps[proxyCell] = rmap;
+                else
+                    m.ProxyKindMaps.Remove(proxyCell);
+                return true;
+            }
+
+            if (op == "plug" && args.Length is 2 or 3 && args[0].StartsWith('c')
+                && VesselText.TryParseNonNegative(args[0][1..], out var pluggedCell) && m.Proxy.TryGetValue(pluggedCell, out var newEp))
+            {
+                if (!ValidateBoundProxyCell(pluggedCell, newEp))
+                {
+                    Rollback();
+                    refusal = "invalid or contested V4 proxy plug";
+                    structuredRefusal = VesselStructuralRefusalKind.InvalidKindMap;
+                    return false;
+                }
+            }
+            else if (op == "cell" && m.Cap.Count > prevCells && m.Proxy.TryGetValue(prevCells, out var appendedEp))
+            {
+                if (!ValidateBoundProxyCell(prevCells, appendedEp))
+                {
+                    Rollback();
+                    refusal = "invalid or contested V4 bound proxy append";
+                    structuredRefusal = VesselStructuralRefusalKind.InvalidKindMap;
+                    return false;
+                }
+            }
+            else if (op is "add" or "spare")
+            {
+                var addedPipe = m.Pipes[^1];
+                foreach (var end in new[] { addedPipe.A, addedPipe.B })
+                {
+                    if (m.Proxy.TryGetValue(end, out var ep) && !ep.Formal
+                        && CheckLiveTakerContention(allMachines, myIdx, ep, prospectiveTaking: true) is { } contest)
+                    {
+                        Rollback();
+                        refusal = contest;
+                        structuredRefusal = VesselStructuralRefusalKind.Structural;
+                        return false;
+                    }
+                }
+            }
+            else if (op == "retarget" && args.Length == 2 && VesselText.TryParseNonNegative(args[0], out var rpk) && rpk < m.Pipes.Count)
+            {
+                var rp = m.Pipes[rpk];
+                foreach (var end in new[] { rp.A, rp.B })
+                {
+                    if (m.Proxy.TryGetValue(end, out var ep) && !ep.Formal
+                        && CheckLiveTakerContention(allMachines, myIdx, ep, prospectiveTaking: true) is { } contest)
+                    {
+                        Rollback();
+                        refusal = contest;
+                        structuredRefusal = VesselStructuralRefusalKind.Structural;
+                        return false;
+                    }
+                }
+            }
+
+            var worldIssues = VesselMachine.ValidateWorld(allMachines);
+            if (worldIssues.Count > 0)
+            {
+                Rollback();
+                structuredRefusal = worldIssues[0].Kind;
+                refusal = worldIssues[0].Message ?? $"V4 edit violated {worldIssues[0].Kind}";
+                return false;
+            }
+            var cycles = VesselStitch.CheckBijectionCycles(allMachines);
+            if (cycles.Count > 0)
+            {
+                Rollback();
+                structuredRefusal = VesselStructuralRefusalKind.KindCycleConflict;
+                refusal = "bijection cycle conflict";
+                return false;
+            }
+            if (op is "add" or "spare" or "mask" or "cost" or "reverse" or "reorient" or "retarget" or "use" or "plug" or "watch" or "cell")
+            {
+                var checkMachines = op is "watch" or "plug" or "cell"
+                    ? Enumerable.Range(0, allMachines.Count)
+                    : (IEnumerable<int>)[myIdx];
+                foreach (var cmi in checkMachines)
+                {
+                    var cm = allMachines[cmi];
+                    for (var pk = 0; pk < cm.Pipes.Count; pk++)
+                    {
+                        var p = cm.Pipes[pk];
+                        // Skip pipes touching unbound formal proxies (open slots are legal!)
+                        if ((cm.Proxy.TryGetValue(p.A, out var ea) && ea.Formal)
+                            || (cm.Proxy.TryGetValue(p.B, out var eb) && eb.Formal))
+                            continue;
+                        var checkFwd = p.Use is not null || !p.Neg;
+                        var checkRev = p.Use is not null || p.Neg;
+                        if (checkFwd)
+                        {
+                            var df = VesselWorld.CompilePipeDirection(allMachines, cmi, pk, p.A, p.B);
+                            if (!df.Valid)
+                            {
+                                Rollback();
+                                structuredRefusal = df.Refusal;
+                                refusal = $"prospective pipe direction refused: {df.Refusal}";
+                                return false;
+                            }
+                        }
+                        if (checkRev)
+                        {
+                            var dr = VesselWorld.CompilePipeDirection(allMachines, cmi, pk, p.B, p.A);
+                            if (!dr.Valid)
+                            {
+                                Rollback();
+                                structuredRefusal = dr.Refusal;
+                                refusal = $"prospective reverse pipe direction refused: {dr.Refusal}";
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Sync(m, prevMarks, prevJoins, prevSockets, pluggedSocket);
         return true;
     }
@@ -128,12 +366,30 @@ public static partial class VesselEdits
         _ => null
     };
 
-    private static Action? Plan(VesselMachine m, string op, string[] a, out string? refusal)
+    private static Action? Plan(
+        VesselMachine m,
+        string op,
+        string[] a,
+        IReadOnlyList<VesselMachine> allMachines,
+        int myIdx,
+        out string? refusal,
+        out VesselStructuralRefusalKind structuredRefusal)
     {
         refusal = null;
+        structuredRefusal = VesselStructuralRefusalKind.None;
         int k, i, j;
         switch (op)
         {
+            case "mask":
+            {
+                if (a.Length != 2 || !PipeIndex(m, a[0], out k) || !VesselText.TryParseKindMask(a[1], m.KindCount, out var km))
+                {
+                    structuredRefusal = VesselStructuralRefusalKind.InvalidKindMask;
+                    return Refuse(out refusal, "mask <pipe> #<k0,k1,...>");
+                }
+                var normalized = km == m.AllKindsMask ? (int?)null : km;
+                return () => m.Pipes[k].KindMask = normalized;
+            }
             // ---- pipe life & orientation --------------------------------
             case "cut":
                 if (a.Length != 1 || !PipeIndex(m, a[0], out k)) return Refuse(out refusal, "cut <pipe>");
@@ -188,19 +444,28 @@ public static partial class VesselEdits
                 var ends = a[1].Split('-');
                 if (ends.Length != 2 || !Cell(m, ends[0], out var na) || !Cell(m, ends[1], out var nb) || na == nb)
                     return Refuse(out refusal, $"retarget ends '{a[1]}' are not two existing cells");
+                if (m.World is not null || allMachines.Count > 1)
+                {
+                    foreach (var end in new[] { na, nb })
+                    {
+                        if (m.Proxy.TryGetValue(end, out var ep) && !ep.Formal
+                            && CheckLiveTakerContention(allMachines, myIdx, ep, prospectiveTaking: true) is { } contest)
+                            return Refuse(out refusal, contest);
+                    }
+                }
                 return () => { m.Pipes[k].A = na; m.Pipes[k].B = nb; };
             }
             case "add":
             case "spare":
             {
-                if (!VesselText.TryParsePipe(a, spare: op == "spare", out var p, out refusal)) return null;
+                if (!VesselText.TryParsePipe(a, spare: op == "spare", out var p, out refusal, out structuredRefusal, m.KindCount)) return null;
                 if (CheckPipe(m, p!) is { } why) return Refuse(out refusal, why);
-                if (m.World is not null)
+                if (m.World is not null || allMachines.Count > 1)
                 {
                     foreach (var end in new[] { p!.A, p.B })
                     {
                         if (m.Proxy.TryGetValue(end, out var ep) && !ep.Formal
-                            && CheckLiveTakerContention(m, end, ep, prospectiveTaking: true) is { } contest)
+                            && CheckLiveTakerContention(allMachines, myIdx, ep, prospectiveTaking: true) is { } contest)
                             return Refuse(out refusal, contest);
                     }
                 }
@@ -217,32 +482,159 @@ public static partial class VesselEdits
                     if (!VesselText.TryParseEndpoint(a[0], out var ep, out refusal)) return null;
                     return () => { m.Proxy[m.Cap.Count] = ep; m.Cap.Add(0); m.InitialN.Add(0); };
                 }
-                if (a.Length != 2 || !VesselText.TryParseNonNegative(a[0], out var cap) || !VesselText.TryParseNonNegative(a[1], out var n))
-                    return Refuse(out refusal, "cell <cap> <n> | cell * | cell <m>.<lane> | cell ?");
-                if (n > cap) return Refuse(out refusal, $"count {n} outside capacity {cap}");
-                return () => { m.Cap.Add(cap); m.InitialN.Add(n); };
+                if (a.Length == 2 && a[0].Contains('.') && a[1].StartsWith('['))
+                {
+                    if (!VesselText.TryParseEndpoint(a[0], out var ep, out refusal)) return null;
+                    if (ep.Formal) return Refuse(out refusal, "formal proxy cannot take a kind map");
+                    if (!VesselText.TryParseProxyKindMap(a[1], m.KindCount, out var pmap))
+                    {
+                        structuredRefusal = VesselStructuralRefusalKind.InvalidKindMap;
+                        return Refuse(out refusal, $"bad proxy kind map '{a[1]}'");
+                    }
+                    return () =>
+                    {
+                        var idx = m.Cap.Count;
+                        m.Proxy[idx] = ep;
+                        m.ProxyKindMaps[idx] = pmap;
+                        m.Cap.Add(0);
+                        m.InitialN.Add(0);
+                    };
+                }
+                if (a.Length == 2 && VesselText.TryParseNonNegative(a[0], out var cap))
+                {
+                    if (a[1].Contains(','))
+                    {
+                        if (m.KindCount == 1)
+                        {
+                            structuredRefusal = VesselStructuralRefusalKind.InvalidInitialVector;
+                            return Refuse(out refusal, "vector cell stock invalid on K=1 machine");
+                        }
+                        var parts = a[1].Split(',');
+                        if (parts.Length != m.KindCount)
+                        {
+                            structuredRefusal = VesselStructuralRefusalKind.InvalidInitialVector;
+                            return Refuse(out refusal, $"expected {m.KindCount} vector components");
+                        }
+                        var vec = new int[m.KindCount];
+                        long sum = 0;
+                        for (var vk = 0; vk < m.KindCount; vk++)
+                        {
+                            if (!VesselText.TryParseNonNegative(parts[vk].Trim(), out var v))
+                            {
+                                structuredRefusal = VesselStructuralRefusalKind.InvalidInitialVector;
+                                return Refuse(out refusal, $"bad vector component '{parts[vk]}'");
+                            }
+                            vec[vk] = v;
+                            sum += v;
+                        }
+                        if (sum > cap)
+                        {
+                            structuredRefusal = VesselStructuralRefusalKind.InvalidInitialVector;
+                            return Refuse(out refusal, $"count {sum} outside capacity {cap}");
+                        }
+                        var totalInt = (int)sum;
+                        return () =>
+                        {
+                            var idx = m.Cap.Count;
+                            m.Cap.Add(cap);
+                            m.InitialN.Add(totalInt);
+                            m.InitialVec[idx] = vec;
+                        };
+                    }
+                    if (m.KindCount >= 2)
+                    {
+                        structuredRefusal = VesselStructuralRefusalKind.InvalidInitialVector;
+                        return Refuse(out refusal, $"bare scalar cell stock ambiguous on K={m.KindCount} machine");
+                    }
+                    if (VesselText.TryParseNonNegative(a[1], out var n))
+                    {
+                        if (n > cap) return Refuse(out refusal, $"count {n} outside capacity {cap}");
+                        return () => { m.Cap.Add(cap); m.InitialN.Add(n); };
+                    }
+                }
+                return Refuse(out refusal, "cell <cap> <n|v0,v1> | cell * | cell <m>.<lane> [[k0,...]] | cell ?");
             }
             case "cap":
             {
                 if (a.Length != 2 || !Cell(m, a[0], out i) || !VesselText.TryParseNonNegative(a[1], out var cap))
                     return Refuse(out refusal, "cap <cell> <capacity>");
                 if (m.Proxy.ContainsKey(i)) return Refuse(out refusal, $"cell {i} is a proxy; its capacity belongs to its owner");
+                if (m.Cap[i] is null) return Refuse(out refusal, $"cell {i} is the exterior and has no finite capacity");
                 var now = m.State is not null && i < m.State.N.Length ? m.State.N[i] : m.InitialN[i];
                 if (cap < now || cap < m.InitialN[i]) return Refuse(out refusal, $"capacity {cap} is below the count {now} already held");
                 return () => m.Cap[i] = cap;
             }
             case "fill":
             {
-                if (a.Length != 2 || !Cell(m, a[0], out i) || !VesselText.TryParseNonNegative(a[1], out var n))
-                    return Refuse(out refusal, "fill <cell> <count>");
+                if (a.Length != 2 || !Cell(m, a[0], out i))
+                    return Refuse(out refusal, "fill <cell> <count|v0,v1>");
+                if (m.GetDiscipline(i) != VesselCellDiscipline.Bag)
+                {
+                    structuredRefusal = VesselStructuralRefusalKind.OrderedFillRefused;
+                    return Refuse(out refusal, $"cell {i} is ordered; scalar/vector fill is refused");
+                }
                 if (m.Proxy.ContainsKey(i)) return Refuse(out refusal, $"cell {i} is a proxy; its stock belongs to its owner");
                 if (m.Cap[i] is null) return Refuse(out refusal, $"cell {i} is the exterior and holds no count");
+                if (a[1].Contains(','))
+                {
+                    if (m.KindCount == 1)
+                    {
+                        structuredRefusal = VesselStructuralRefusalKind.InvalidInitialVector;
+                        return Refuse(out refusal, "vector fill invalid on K=1 machine");
+                    }
+                    var parts = a[1].Split(',');
+                    if (parts.Length != m.KindCount)
+                    {
+                        structuredRefusal = VesselStructuralRefusalKind.InvalidInitialVector;
+                        return Refuse(out refusal, $"expected {m.KindCount} vector components");
+                    }
+                    var vec = new int[m.KindCount];
+                    long sum = 0;
+                    for (var vk = 0; vk < m.KindCount; vk++)
+                    {
+                        if (!VesselText.TryParseNonNegative(parts[vk].Trim(), out var v))
+                        {
+                            structuredRefusal = VesselStructuralRefusalKind.InvalidInitialVector;
+                            return Refuse(out refusal, $"bad vector component '{parts[vk]}'");
+                        }
+                        vec[vk] = v;
+                        sum += v;
+                    }
+                    if (sum > m.Cap[i]!.Value)
+                    {
+                        structuredRefusal = VesselStructuralRefusalKind.InvalidInitialVector;
+                        return Refuse(out refusal, $"count {sum} outside capacity {m.Cap[i]}");
+                    }
+                    var totalInt = (int)sum;
+                    return () =>
+                    {
+                        m.InitialN[i] = totalInt;
+                        m.InitialVec[i] = vec;
+                        if (m.State is not null && i < m.State.N.Length)
+                        {
+                            m.State.N[i] = totalInt;
+                            if (m.State.Vec is not null && i < m.State.Vec.Length)
+                                m.State.Vec[i] = (int[])vec.Clone();
+                        }
+                    };
+                }
+                if (m.KindCount >= 2)
+                {
+                    structuredRefusal = VesselStructuralRefusalKind.InvalidInitialVector;
+                    return Refuse(out refusal, $"bare scalar fill ambiguous on K={m.KindCount} machine");
+                }
+                if (!VesselText.TryParseNonNegative(a[1], out var n))
+                    return Refuse(out refusal, "fill <cell> <count>");
                 if (n > m.Cap[i]!.Value) return Refuse(out refusal, $"count {n} outside capacity {m.Cap[i]}");
                 return () =>
                 {
                     m.InitialN[i] = n;
                     if (m.State is not null && i < m.State.N.Length)
+                    {
                         m.State.N[i] = n;
+                        if (m.State.Vec is not null && i < m.State.Vec.Length)
+                            m.State.Vec[i] = [n];
+                    }
                 };
             }
             case "pin":
@@ -253,7 +645,7 @@ public static partial class VesselEdits
             // ---- landmarks, joins, goals -----------------------------------
             case "landmark":
             {
-                if (!VesselText.TryParseLandmark(a, out var mk, out refusal)) return null;
+                if (!VesselText.TryParseLandmark(a, out var mk, out refusal, out structuredRefusal, m.KindCount)) return null;
                 if (CheckMark(m, mk!) is { } why) return Refuse(out refusal, why);
                 return () => m.Marks.Add(mk!);
             }
@@ -323,7 +715,7 @@ public static partial class VesselEdits
                 return () => m.Sockets.Add(ep);
             }
             case "plug":
-                return PlanPlug(m, a, out refusal);
+                return PlanPlug(m, a, allMachines, myIdx, out refusal, out structuredRefusal);
 
             default:
                 return Refuse(out refusal, $"unknown edit '{op}'");
@@ -331,12 +723,19 @@ public static partial class VesselEdits
     }
 
     /// <summary><c>plug &lt;j&gt; m.lane</c> or <c>plug K&lt;j&gt; m.lane</c> binds a socket;
-    /// <c>plug c&lt;i&gt; m.lane</c> binds a proxy cell. Either may be given <c>?</c> to
+    /// <c>plug c&lt;i&gt; m.lane [[k0,...]]</c> binds a proxy cell. Either may be given <c>?</c> to
     /// unbind it back to a formal slot.</summary>
-    private static Action? PlanPlug(VesselMachine m, string[] a, out string? refusal)
+    private static Action? PlanPlug(
+        VesselMachine m,
+        string[] a,
+        IReadOnlyList<VesselMachine> allMachines,
+        int myIdx,
+        out string? refusal,
+        out VesselStructuralRefusalKind structuredRefusal)
     {
         refusal = null;
-        if (a.Length != 2) return Refuse(out refusal, "plug <socket>|K<j>|c<i> <m>.<lane>|?");
+        structuredRefusal = VesselStructuralRefusalKind.None;
+        if (a.Length is < 2 or > 3) return Refuse(out refusal, "plug <socket>|K<j>|c<i> <m>.<lane>|? [[k0,...]]");
         if (!VesselText.TryParseEndpoint(a[1], out var ep, out refusal)) return null;
 
         var slot = a[0];
@@ -346,13 +745,37 @@ public static partial class VesselEdits
                 return Refuse(out refusal, $"plug target '{slot}' is not a cell of this machine");
             if (!m.Proxy.ContainsKey(cell))
                 return Refuse(out refusal, $"cell {cell} is not a proxy (C ? or C m.lane), so it cannot be plugged");
-            if (ep.Peer == m.MachineIndex && m.World is not null && !ep.Formal)
+            int[]? explicitMap = null;
+            if (a.Length == 3)
+            {
+                if (ep.Formal)
+                {
+                    structuredRefusal = VesselStructuralRefusalKind.InvalidKindMap;
+                    return Refuse(out refusal, "formal proxy plug cannot take a kind map");
+                }
+                if (!VesselText.TryParseProxyKindMap(a[2], m.KindCount, out var pmap))
+                {
+                    structuredRefusal = VesselStructuralRefusalKind.InvalidKindMap;
+                    return Refuse(out refusal, $"bad proxy kind map '{a[2]}'");
+                }
+                explicitMap = pmap;
+            }
+            if (ep.Peer == myIdx && (m.World is not null || allMachines.Count > 1) && !ep.Formal)
                 return Refuse(out refusal, "a proxy cannot read its own machine");
-            if (m.World is not null && !ep.Formal
-                && CheckLiveTakerContention(m, cell, ep, prospectiveTaking: m.Pipes.Any(p => p.A == cell || p.B == cell)) is { } contest)
+            if ((m.World is not null || allMachines.Count > 1) && !ep.Formal
+                && CheckLiveTakerContention(allMachines, myIdx, ep, prospectiveTaking: m.Pipes.Any(p => p.A == cell || p.B == cell)) is { } contest)
                 return Refuse(out refusal, contest);
-            return () => m.Proxy[cell] = ep;
+            return () =>
+            {
+                m.Proxy[cell] = ep;
+                if (explicitMap is not null)
+                    m.ProxyKindMaps[cell] = explicitMap;
+                else
+                    m.ProxyKindMaps.Remove(cell);
+            };
         }
+        if (a.Length != 2)
+            return Refuse(out refusal, "socket plug does not accept a kind map");
         var body = slot.StartsWith('K') ? slot[1..] : slot;
         if (!VesselText.TryParseNonNegative(body, out var j) || j >= m.Sockets.Count)
             return Refuse(out refusal, $"plug target '{slot}' is not a socket of this machine");
@@ -372,16 +795,15 @@ public static partial class VesselEdits
         return next;
     }
 
-    /// <summary>When editing inside a live world, refuses a proxy binding or new pipe
+    /// <summary>When editing inside a world/scope, refuses a proxy binding or pipe
     /// that would create a second taker on an owner cell (including across aliased port lanes).</summary>
-    private static string? CheckLiveTakerContention(VesselMachine m, int cell, VesselEndpoint ep, bool prospectiveTaking)
+    private static string? CheckLiveTakerContention(IReadOnlyList<VesselMachine> allMachines, int myIdx, VesselEndpoint ep, bool prospectiveTaking)
     {
-        var world = m.World;
-        if (world is null || !prospectiveTaking || ep.Formal)
+        if (!prospectiveTaking || ep.Formal)
             return null;
-        if (ep.Peer < 0 || ep.Peer >= world.Machines.Count)
+        if (ep.Peer < 0 || ep.Peer >= allMachines.Count)
             return null;
-        var peer = world.Machines[ep.Peer];
+        var peer = allMachines[ep.Peer];
         if (ep.Lane < 0 || ep.Lane >= peer.Port.Count)
             return null;
         var lane = peer.Port[ep.Lane];
@@ -389,11 +811,11 @@ public static partial class VesselEdits
             return null;
         var ownerCell = lane.Index;
 
-        for (var mi = 0; mi < world.Machines.Count; mi++)
+        for (var mi = 0; mi < allMachines.Count; mi++)
         {
-            if (mi == m.MachineIndex)
+            if (mi == myIdx)
                 continue;
-            var other = world.Machines[mi];
+            var other = allMachines[mi];
             foreach (var (oc, oep) in other.Proxy)
             {
                 if (oep.Formal || oep.Peer != ep.Peer || oep.Lane < 0 || oep.Lane >= peer.Port.Count)
@@ -418,6 +840,10 @@ public static partial class VesselEdits
         if (st is not null)
         {
             st.N = Grow(st.N, m.Cap.Count, i => m.Proxy.ContainsKey(i) ? 0 : m.InitialN[i]);
+            if (st.Vec is not null)
+                st.Vec = Grow(st.Vec, m.Cap.Count, i => m.Proxy.ContainsKey(i) || m.Cap[i] is null ? new int[m.KindCount] : m.GetInitialVec(i));
+            if (st.Parcels is not null)
+                st.Parcels = Grow(st.Parcels, m.Cap.Count, i => m.GetDiscipline(i) != VesselCellDiscipline.Bag ? m.GetInitialParcels(i) : []);
             st.F = Grow(st.F, m.Pipes.Count, _ => 0);
             st.T = Grow(st.T, m.Pipes.Count, _ => 0);
             st.B = Grow(st.B, m.Pipes.Count, _ => 0);

@@ -44,7 +44,8 @@ public sealed record VesselPartBinding(
     int PeerPart,
     int PeerMachine,
     int PeerLane,
-    bool AllowOpposed = true);
+    bool AllowOpposed = true,
+    IReadOnlyList<int>? KindMap = null);
 
 /// <summary>An assembly, or the refusals that stopped it (as data). Inputs are never modified.</summary>
 public sealed record VesselAssemblyResult(VesselAssembly? Assembly, IReadOnlyList<VesselStitchRefusal> Refusals);
@@ -128,7 +129,7 @@ public static class VesselAssemble
             }
             abs.Add(new VesselBinding(
                 ranges[b.Part].Start + b.Machine, b.Kind, b.Slot,
-                ranges[b.PeerPart].Start + b.PeerMachine, b.PeerLane, b.AllowOpposed));
+                ranges[b.PeerPart].Start + b.PeerMachine, b.PeerLane, b.AllowOpposed, b.KindMap));
         }
         if (refusals.Count > 0)
             return new VesselAssemblyResult(null, refusals);
@@ -222,7 +223,11 @@ public static class VesselAssemble
     /// turning an exported owner cell into a proxy, or introducing a new contested taker.
     /// Newly plugged formal slots are validated through <see cref="VesselStitch.Stitch"/> and
     /// appended to the top-level witness so <see cref="Reopen"/> lifts them cleanly.</summary>
-    public static VesselAssemblyResult TryEdit(VesselAssembly assembly, int machine, string edit)
+    public static VesselAssemblyResult TryEdit(
+        VesselAssembly assembly,
+        int machine,
+        string edit,
+        IReadOnlySet<(int Machine, int Cell)>? originalTakingProxies = null)
     {
         static VesselAssemblyResult Refuse(string why) => new(null, [new(-1, why)]);
         if (machine < 0 || machine >= assembly.Machines.Count)
@@ -230,7 +235,7 @@ public static class VesselAssemble
 
         var before = assembly.Machines;
         var copy = before.Select(m => m.Clone()).ToList();
-        if (!VesselEdits.TryApply(copy[machine], edit, out var refusal))
+        if (!VesselEdits.TryApply(copy[machine], edit, out var refusal, out _, scope: copy, machineIndex: machine))
             return Refuse(refusal ?? "edit refused");
 
         // Pre-check that every witnessed seam still matches its incoming boundary.
@@ -298,7 +303,9 @@ public static class VesselAssemble
         {
             if (!ep.Formal && (!before[machine].Proxy.TryGetValue(cell, out var prior) || prior.Formal))
             {
-                bindings.Add(new(machine, VesselSlotKind.Proxy, cell, ep.Peer, ep.Lane));
+                int[]? kmap = edited.ProxyKindMaps.TryGetValue(cell, out var pm) ? (int[])pm.Clone() : null;
+                edited.ProxyKindMaps.Remove(cell);
+                bindings.Add(new(machine, VesselSlotKind.Proxy, cell, ep.Peer, ep.Lane, KindMap: kmap));
                 edited.Proxy[cell] = VesselEndpoint.Unbound;
             }
         }
@@ -348,7 +355,8 @@ public static class VesselAssemble
         {
             if (ep.Formal)
                 continue;
-            var touchedBefore = before[machine].Pipes.Any(p => p.A == cell || p.B == cell);
+            var touchedBefore = before[machine].Pipes.Any(p => p.A == cell || p.B == cell)
+                || (originalTakingProxies is not null && originalTakingProxies.Contains((machine, cell)));
             var touchedAfter = copy[machine].Pipes.Any(p => p.A == cell || p.B == cell);
             if (!touchedBefore && touchedAfter)
                 return Refuse($"M{machine} proxy cell {cell} reads M{ep.Peer} without taking; an edit may not turn a reader into a taker");

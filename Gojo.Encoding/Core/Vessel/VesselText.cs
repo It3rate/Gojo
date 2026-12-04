@@ -108,25 +108,122 @@ public static class VesselText
         return false;
     }
 
-    /// <summary>Reads pipe tokens <c>a-b w [k:1] [@[!]ref] [?gate]... [^trigger]...</c>.</summary>
-    public static bool TryParsePipe(IReadOnlyList<string> t, bool spare, out VesselPipe? pipe, out string? refusal)
+    /// <summary>Parses a V4 kind bitmask token such as <c>#0</c> or <c>#0,2</c>.</summary>
+    public static bool TryParseKindMask(string token, int kindCount, out int mask)
+    {
+        mask = 0;
+        if (string.IsNullOrWhiteSpace(token) || !token.StartsWith('#'))
+            return false;
+        var body = token[1..].Trim();
+        if (body.Length == 0) return false;
+        foreach (var part in body.Split(','))
+        {
+            if (!TryParseNonNegative(part.Trim(), out var k) || k >= kindCount)
+                return false;
+            mask |= 1 << k;
+        }
+        return mask != 0;
+    }
+
+    public static string FormatMask(int mask, int kindCount)
+    {
+        var ks = new List<int>();
+        for (var k = 0; k < kindCount; k++)
+            if (((mask >> k) & 1) != 0) ks.Add(k);
+        return "#" + string.Join(",", ks);
+    }
+
+    /// <summary>Parses a V4 inline ordered parcel list such as <c>[1#0,2#1]</c>, <c>[]</c>, or K=1 shorthand <c>[1,2]</c>.</summary>
+    public static bool TryParseParcelList(string token, int kindCount, out List<VesselParcel> parcels, out int[] hist)
+    {
+        parcels = [];
+        hist = new int[kindCount];
+        var s = (token ?? "").Trim();
+        if (!s.StartsWith('[') || !s.EndsWith(']'))
+            return false;
+        var inner = s[1..^1].Trim();
+        if (inner.Length == 0)
+            return true;
+
+        foreach (var rawItem in inner.Split(','))
+        {
+            var item = rawItem.Trim();
+            if (item.Length == 0) return false;
+            var hash = item.IndexOf('#');
+            int id, kind;
+            if (hash < 0)
+            {
+                if (kindCount != 1 || !TryParseNonNegative(item, out id))
+                    return false;
+                kind = 0;
+            }
+            else
+            {
+                if (!TryParseNonNegative(item[..hash], out id)
+                    || !TryParseNonNegative(item[(hash + 1)..], out kind)
+                    || kind >= kindCount)
+                    return false;
+            }
+            parcels.Add(new VesselParcel(id, kind));
+            hist[kind]++;
+        }
+        return true;
+    }
+
+    /// <summary>Parses an inline bound proxy kind map suffix such as <c>[1,0]</c> or <c>[0,0]</c>.</summary>
+    public static bool TryParseProxyKindMap(string token, int localK, out int[] map)
+    {
+        map = [];
+        var s = (token ?? "").Trim();
+        if (!s.StartsWith('[') || !s.EndsWith(']')) return false;
+        var inner = s[1..^1].Trim();
+        if (inner.Length == 0) return false;
+        var parts = inner.Split(',');
+        if (parts.Length != localK) return false;
+        var parsed = new int[localK];
+        for (var i = 0; i < localK; i++)
+        {
+            if (!TryParseNonNegative(parts[i].Trim(), out var v) || v >= VesselLimits.MaxKinds)
+                return false;
+            parsed[i] = v;
+        }
+        map = parsed;
+        return true;
+    }
+
+    /// <summary>Reads pipe tokens <c>a-b w [k:1] [@[!]ref] [?gate]... [^trigger]... [#mask]</c>.</summary>
+    public static bool TryParsePipe(IReadOnlyList<string> t, bool spare, out VesselPipe? pipe, out string? refusal, int kindCount = 1) =>
+        TryParsePipe(t, spare, out pipe, out refusal, out _, kindCount);
+
+    /// <summary>Reads pipe tokens <c>a-b w [k:1] [@[!]ref] [?gate]... [^trigger]... [#mask]</c> with structured refusal kind.</summary>
+    public static bool TryParsePipe(
+        IReadOnlyList<string> t,
+        bool spare,
+        out VesselPipe? pipe,
+        out string? refusal,
+        out VesselStructuralRefusalKind refusalKind,
+        int kindCount = 1)
     {
         pipe = null;
         refusal = null;
+        refusalKind = VesselStructuralRefusalKind.None;
         if (t.Count < 2)
         {
             refusal = "a pipe needs '<a>-<b> <width>'";
+            refusalKind = VesselStructuralRefusalKind.Structural;
             return false;
         }
         var ends = t[0].Split('-');
         if (ends.Length != 2 || !TryParseNonNegative(ends[0], out var a) || !TryParseNonNegative(ends[1], out var b))
         {
             refusal = $"bad pipe ends '{t[0]}'";
+            refusalKind = VesselStructuralRefusalKind.Structural;
             return false;
         }
         if (!TryParseNonNegative(t[1], out var width))
         {
             refusal = $"bad pipe width '{t[1]}'";
+            refusalKind = VesselStructuralRefusalKind.Structural;
             return false;
         }
 
@@ -135,6 +232,8 @@ public static class VesselText
         var neg = false;
         var gates = new List<VesselGate>();
         var rec = new List<VesselGate>();
+        int? kindMask = null;
+        var sawKindMask = false;
         for (var i = 2; i < t.Count; i++)
         {
             var x = t[i];
@@ -153,23 +252,50 @@ public static class VesselText
                 if (body.Length > 0)
                 {
                     if (!TryParseRef(body, out var r, out refusal))
+                    {
+                        refusalKind = VesselStructuralRefusalKind.Structural;
                         return false;
+                    }
                     use = r;
                 }
             }
             else if (x[0] is '?' or '^')
             {
                 if (!TryParseGate(x[1..], out var g, out refusal))
+                {
+                    refusalKind = VesselStructuralRefusalKind.Structural;
                     return false;
+                }
                 (x[0] == '?' ? gates : rec).Add(g);
+            }
+            else if (x[0] == '#')
+            {
+                if (sawKindMask)
+                {
+                    refusal = $"duplicate kind mask '{x}'";
+                    refusalKind = VesselStructuralRefusalKind.InvalidKindMask;
+                    return false;
+                }
+                if (!TryParseKindMask(x, kindCount, out var km))
+                {
+                    refusal = $"bad kind mask '{x}'";
+                    refusalKind = VesselStructuralRefusalKind.InvalidKindMask;
+                    return false;
+                }
+                sawKindMask = true;
+                kindMask = km;
             }
             else
             {
                 refusal = $"bad pipe token '{x}'";
+                refusalKind = VesselStructuralRefusalKind.Structural;
                 return false;
             }
         }
-        pipe = new VesselPipe(a, b, width, cost, use, neg, gates, spare, rec);
+        var allMask = (1 << kindCount) - 1;
+        if (kindMask == allMask)
+            kindMask = null;
+        pipe = new VesselPipe(a, b, width, cost, use, neg, gates, spare, rec, kindMask);
         return true;
     }
 
@@ -185,14 +311,70 @@ public static class VesselText
         return true;
     }
 
-    /// <summary>Reads a landmark: <c>@cell</c>, <c>{set}</c>, or <c>atom mark [h] [edge]</c>.</summary>
-    public static bool TryParseLandmark(IReadOnlyList<string> t, out VesselMark? mark, out string? refusal)
+    /// <summary>Parses a scalar atom or V4 per-kind stock atom <c>n&lt;c&gt;#&lt;k&gt;</c>.</summary>
+    public static bool TryParseTypedAtom(string token, int kindCount, out string baseAtom, out int? kind, out string? refusal) =>
+        TryParseTypedAtom(token, kindCount, out baseAtom, out kind, out refusal, out _);
+
+    /// <summary>Parses a scalar atom or V4 per-kind stock atom <c>n&lt;c&gt;#&lt;k&gt;</c> with structured refusal kind.</summary>
+    public static bool TryParseTypedAtom(
+        string token,
+        int kindCount,
+        out string baseAtom,
+        out int? kind,
+        out string? refusal,
+        out VesselStructuralRefusalKind refusalKind)
+    {
+        baseAtom = token;
+        kind = null;
+        refusal = null;
+        refusalKind = VesselStructuralRefusalKind.None;
+        var hash = token.IndexOf('#');
+        if (hash < 0)
+        {
+            if (TryParseAtom(token, out _, out _))
+                return true;
+            refusalKind = VesselStructuralRefusalKind.Structural;
+            return false;
+        }
+
+        var left = token[..hash];
+        var right = token[(hash + 1)..];
+        if (left.Length < 2 || left[0] != 'n' || !TryParseNonNegative(left[1..], out _))
+        {
+            refusal = $"bad kind-qualified atom '{token}' (only n<c>#<k> is supported)";
+            refusalKind = VesselStructuralRefusalKind.InvalidTypedMark;
+            return false;
+        }
+        if (!TryParseNonNegative(right, out var k) || k >= kindCount)
+        {
+            refusal = $"bad kind index in '{token}' for K={kindCount}";
+            refusalKind = VesselStructuralRefusalKind.InvalidTypedMark;
+            return false;
+        }
+        baseAtom = left;
+        kind = k;
+        return true;
+    }
+
+    /// <summary>Reads a landmark: <c>@cell</c>, <c>{set}</c>, or <c>atom mark [h] [edge]</c> (including V4 <c>n&lt;c&gt;#&lt;k&gt;</c>).</summary>
+    public static bool TryParseLandmark(IReadOnlyList<string> t, out VesselMark? mark, out string? refusal, int kindCount = 1) =>
+        TryParseLandmark(t, out mark, out refusal, out _, kindCount);
+
+    /// <summary>Reads a landmark with structured refusal kind.</summary>
+    public static bool TryParseLandmark(
+        IReadOnlyList<string> t,
+        out VesselMark? mark,
+        out string? refusal,
+        out VesselStructuralRefusalKind refusalKind,
+        int kindCount = 1)
     {
         mark = null;
         refusal = null;
+        refusalKind = VesselStructuralRefusalKind.None;
         if (t.Count == 0)
         {
             refusal = "a landmark needs '@<cell>', '{set}' or '<atom> <mark> [h] [edge]'";
+            refusalKind = VesselStructuralRefusalKind.Structural;
             return false;
         }
         if (t[0].StartsWith('@'))
@@ -200,6 +382,7 @@ public static class VesselText
             if (t.Count != 1 || !TryParseNonNegative(t[0][1..], out var cell))
             {
                 refusal = $"bad path landmark '{string.Join(' ', t)}'";
+                refusalKind = VesselStructuralRefusalKind.Structural;
                 return false;
             }
             mark = new VesselMark(VesselMarkKind.Path, pathCell: cell);
@@ -210,28 +393,39 @@ public static class VesselText
             if (t.Count != 1 || !t[0].EndsWith('}') || !TryParseSet(t[0], out var sup, out refusal))
             {
                 refusal ??= $"bad open landmark '{string.Join(' ', t)}'";
+                refusalKind = VesselStructuralRefusalKind.Structural;
                 return false;
             }
             mark = new VesselMark(VesselMarkKind.Open, support: sup);
             return true;
         }
-        if (t.Count < 2 || !TryParseAtom(t[0], out _, out _))
+        if (t.Count < 2 || !TryParseTypedAtom(t[0], kindCount, out var atomBase, out var atomKind, out refusal, out refusalKind))
         {
-            refusal = $"bad read landmark '{string.Join(' ', t)}' (expected <atom> <mark>)";
+            refusal ??= $"bad read landmark '{string.Join(' ', t)}' (expected <atom> <mark>)";
+            if (refusalKind == VesselStructuralRefusalKind.None)
+                refusalKind = VesselStructuralRefusalKind.Structural;
             return false;
         }
         int? markInt = null;
         string? markAtom = null;
+        int? thresholdKind = null;
         if (TryParseInt(t[1], out var mi))
+        {
             markInt = mi;
-        else if (TryParseAtom(t[1], out _, out _))
-            markAtom = t[1];
+        }
+        else if (TryParseTypedAtom(t[1], kindCount, out var mAtomBase, out var mKind, out refusal, out refusalKind))
+        {
+            markAtom = mAtomBase;
+            thresholdKind = mKind;
+        }
         else
         {
-            refusal = $"bad landmark mark '{t[1]}'";
+            refusal ??= $"bad landmark mark '{t[1]}'";
+            if (refusalKind == VesselStructuralRefusalKind.None)
+                refusalKind = VesselStructuralRefusalKind.Structural;
             return false;
         }
-        var lm = new VesselMark(VesselMarkKind.Read, atom: t[0], markInt: markInt, markAtom: markAtom);
+        var lm = new VesselMark(VesselMarkKind.Read, atom: atomBase, markInt: markInt, markAtom: markAtom, atomKind: atomKind, thresholdKind: thresholdKind);
         for (var i = 2; i < t.Count; i++)
         {
             if (VesselWords.TryParseGlyph(t[i], out var edge))
@@ -241,6 +435,7 @@ public static class VesselText
             else
             {
                 refusal = $"bad landmark token '{t[i]}'";
+                refusalKind = VesselStructuralRefusalKind.Structural;
                 return false;
             }
         }
@@ -254,21 +449,52 @@ public static class VesselText
 
     private static string Gate(VesselGate g) => $"{g.Ref}{(g.Certain ? ":" : "~")}{Set(g.Mask)}";
 
-    /// <summary>One machine as VESSEL-3 lines, without the <c>V</c>/<c>T</c> header.
-    /// A recruited spare is written as an active pipe; a cut pipe as a spare with no
-    /// trigger (it never runs).</summary>
+    /// <summary>One machine as VESSEL-3/VESSEL-4 lines, without the <c>V</c>/<c>T</c> header.
+    /// Emits byte-identical VESSEL-3 lines whenever <see cref="VesselMachine.IsPlainV3"/> holds.</summary>
     public static string WriteMachine(VesselMachine m)
     {
         var sb = new StringBuilder();
-        sb.Append(m.Orient == 0 ? "M -" : "M").Append('\n');
+        sb.Append(m.Orient == 0 ? "M -" : "M");
+        if (m.KindCount > 1)
+            sb.Append(" #").Append(m.KindCount);
+        sb.Append('\n');
+
+        var allMask = m.AllKindsMask;
         for (var i = 0; i < m.Cap.Count; i++)
         {
             if (m.Proxy.TryGetValue(i, out var ep))
-                sb.Append("C ").Append(ep).Append('\n');
+            {
+                sb.Append("C ").Append(ep);
+                if (!ep.Formal && m.ProxyKindMaps.TryGetValue(i, out var pmap) && pmap.Length > 0)
+                    sb.Append(" [").Append(string.Join(",", pmap)).Append(']');
+                sb.Append('\n');
+            }
             else if (m.Cap[i] is null)
+            {
                 sb.Append("C *\n");
+            }
+            else if (m.GetDiscipline(i) != VesselCellDiscipline.Bag)
+            {
+                var dChar = m.GetDiscipline(i) == VesselCellDiscipline.Fifo ? 'F' : 'L';
+                sb.Append($"C {m.Cap[i]} {dChar} [");
+                var list = m.GetInitialParcels(i);
+                for (var pi = 0; pi < list.Count; pi++)
+                {
+                    if (pi > 0) sb.Append(',');
+                    sb.Append(list[pi].Id);
+                    if (m.KindCount > 1) sb.Append('#').Append(list[pi].Kind);
+                }
+                sb.Append("]\n");
+            }
+            else if (m.KindCount > 1)
+            {
+                var vec = m.GetInitialVec(i);
+                sb.Append($"C {m.Cap[i]} ").Append(string.Join(",", vec)).Append('\n');
+            }
             else
+            {
                 sb.Append($"C {m.Cap[i]} {m.InitialN[i]}\n");
+            }
         }
         foreach (var (a, b) in m.Pins)
             sb.Append($"J {a} {b}\n");
@@ -288,6 +514,8 @@ public static class VesselText
                 foreach (var g in p.Recruit)
                     line.Append(" ^").Append(Gate(g));
             }
+            if (p.KindMask is int km && km != allMask)
+                line.Append(' ').Append(FormatMask(km, m.KindCount));
             sb.Append(line).Append('\n');
         }
         foreach (var mk in m.Marks)
@@ -301,7 +529,11 @@ public static class VesselText
                     sb.Append("L {").Append(mk.Support == VesselWords.AllMask ? "" : Set(mk.Support)).Append("}\n");
                     break;
                 default:
-                    sb.Append($"L {mk.Atom} {(mk.MarkAtom ?? mk.MarkInt?.ToString(System.Globalization.CultureInfo.InvariantCulture))}");
+                    var aText = mk.AtomKind is int ak ? $"{mk.Atom}#{ak}" : mk.Atom;
+                    var mText = mk.ThresholdKind is int tk && mk.MarkAtom is not null
+                        ? $"{mk.MarkAtom}#{tk}"
+                        : (mk.MarkAtom ?? mk.MarkInt?.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    sb.Append($"L {aText} {mText}");
                     if (mk.Resolution != 0)
                         sb.Append(' ').Append(mk.Resolution);
                     if (mk.Edge is not null)
@@ -321,12 +553,14 @@ public static class VesselText
         return sb.ToString();
     }
 
-    /// <summary>A whole program as VESSEL-3 text that <see cref="VesselParser.Parse"/> reads back.</summary>
+    /// <summary>A whole program as VESSEL-3 (when all machines are plain V3) or VESSEL-4 text.</summary>
     public static string Write(IEnumerable<VesselMachine> machines, int ticks = 12)
     {
+        var list = machines as IReadOnlyList<VesselMachine> ?? machines.ToList();
+        var isV3 = list.All(m => m.IsPlainV3);
         var sb = new StringBuilder();
-        sb.Append("V 3\n").Append($"T {ticks}\n");
-        foreach (var m in machines)
+        sb.Append(isV3 ? "V 3\n" : "V 4\n").Append($"T {ticks}\n");
+        foreach (var m in list)
             sb.Append(WriteMachine(m));
         return sb.ToString();
     }

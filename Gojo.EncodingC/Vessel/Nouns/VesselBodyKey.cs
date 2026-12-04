@@ -81,10 +81,24 @@ public readonly record struct VesselBodyKey(string Structure, string State, bool
     public const int DefaultPermutationCap = 720;
     private static long _uniqueCounter;
 
+    /// <summary>Result of joint body + external parcel-handle canonicalization.</summary>
+    public sealed record CanonicalBindingResult(
+        VesselBodyKey Key,
+        IReadOnlyDictionary<int, int> ParcelIdMap,
+        IReadOnlyList<int> CanonicalGoalParcelIds);
+
     public static VesselBodyKey Compute(
         VesselMachine machine,
         int maxPermutations = DefaultPermutationCap) =>
         Compute([machine], VesselNounRef.Single(0), maxPermutations);
+
+    /// <summary>Computes a canonical V4 body key jointly with caller-provided goal/binding parcel IDs,
+    /// transporting each positive handle through the exact winning alpha-renaming map.</summary>
+    public static CanonicalBindingResult ComputeWithBindings(
+        VesselMachine machine,
+        IReadOnlyList<int> goalParcelIds,
+        int maxPermutations = DefaultPermutationCap) =>
+        CanonicalizeV4Machine(machine, VesselNounRef.Single(0), goalParcelIds, maxPermutations);
 
     public static VesselBodyKey Compute(
         IReadOnlyList<VesselMachine> sceneMachines,
@@ -101,9 +115,37 @@ public readonly record struct VesselBodyKey(string Structure, string State, bool
         var stateParts = new string[nounRef.MachineCount];
         var unique = false;
 
+        // For multi-machine bodies, pin kind symmetry to identity on any machine participating in an internal
+        // cross-machine material seam so sibling machines cannot independently permute shared kinds into a collision!
+        var pinKindOnOffset = new bool[nounRef.MachineCount];
+        if (nounRef.MachineCount >= 2)
+        {
+            for (var off = 0; off < nounRef.MachineCount; off++)
+            {
+                var sm = sceneMachines[nounRef.FirstMachine + off];
+                foreach (var (_, ep) in sm.Proxy)
+                {
+                    if (!ep.Formal && nounRef.Contains(ep.Peer))
+                    {
+                        pinKindOnOffset[off] = true;
+                        pinKindOnOffset[ep.Peer - nounRef.FirstMachine] = true;
+                    }
+                }
+            }
+        }
+
         for (var offset = 0; offset < nounRef.MachineCount; offset++)
         {
             var m = sceneMachines[nounRef.FirstMachine + offset];
+            if (!m.IsPlainV3)
+            {
+                var v4 = CanonicalizeV4Machine(m, nounRef, [], maxPermutations, pinKindOnOffset[offset]);
+                if (v4.Key.Unique)
+                    return v4.Key;
+                structParts[offset] = v4.Key.Structure;
+                stateParts[offset] = v4.Key.State;
+                continue;
+            }
             var (sKey, sUnique) = CanonicalizeMachine(m, nounRef, includeState: false, maxPermutations);
             var (stKey, stUnique) = CanonicalizeMachine(m, nounRef, includeState: true, maxPermutations);
             if (sUnique || stUnique)
@@ -146,7 +188,7 @@ public readonly record struct VesselBodyKey(string Structure, string State, bool
             newToOld[ni] = oldIdx;
         }
 
-        var copy = new VesselMachine(machine.Orient);
+        var copy = new VesselMachine(machine.Orient) { KindCount = machine.KindCount };
         for (var newIdx = 0; newIdx < n; newIdx++)
         {
             var oldIdx = newToOld[newIdx];
@@ -154,6 +196,14 @@ public readonly record struct VesselBodyKey(string Structure, string State, bool
             copy.InitialN.Add(machine.InitialN[oldIdx]);
             if (machine.Proxy.TryGetValue(oldIdx, out var ep))
                 copy.Proxy[newIdx] = ep;
+            if (machine.InitialVec.TryGetValue(oldIdx, out var vec))
+                copy.InitialVec[newIdx] = (int[])vec.Clone();
+            if (machine.CellDisciplines.TryGetValue(oldIdx, out var disc))
+                copy.CellDisciplines[newIdx] = disc;
+            if (machine.InitialParcels.TryGetValue(oldIdx, out var plist))
+                copy.InitialParcels[newIdx] = new List<VesselParcel>(plist);
+            if (machine.ProxyKindMaps.TryGetValue(oldIdx, out var kmap))
+                copy.ProxyKindMaps[newIdx] = (int[])kmap.Clone();
         }
         foreach (var (a, b) in machine.Pins)
             copy.Pins.Add((oldToNew[a], oldToNew[b]));
@@ -599,5 +649,428 @@ public readonly record struct VesselBodyKey(string Structure, string State, bool
         if (atom.Length >= 2 && IsCellAtomLetter(atom[0]) && int.TryParse(atom.AsSpan(1), out var idx) && idx >= 0 && idx < oldToNew.Count)
             return $"{atom[0]}{oldToNew[idx]}";
         return atom;
+    }
+
+    // ─── Core V4 typed + identity canonicalization ─────────────────────────
+
+    private static CanonicalBindingResult CanonicalizeV4Machine(
+        VesselMachine m,
+        VesselNounRef nounRef,
+        IReadOnlyList<int> goalParcelIds,
+        int maxSymmetries,
+        bool pinKindSymmetry = false)
+    {
+        var kCount = m.KindCount;
+        var cCount = m.Cap.Count;
+
+        // 1. Determine legal kind symmetries: identity-only if pinned by an internal cross-machine material seam,
+        //    or if any Bag cell has a multi-kind outgoing/reversible pipe
+        var bagHasMultiKindPipe = false;
+        for (var pk = 0; pk < m.Pipes.Count; pk++)
+        {
+            if (VesselMachine.PopCount(m.GetPipeMask(pk)) < 2) continue;
+            var p = m.Pipes[pk];
+            var aCanSend = !p.Neg || p.Use is not null;
+            var bCanSend = p.Neg || p.Use is not null;
+            var aIsBag = p.A >= 0 && p.A < cCount && m.GetDiscipline(p.A) == VesselCellDiscipline.Bag;
+            var bIsBag = p.B >= 0 && p.B < cCount && m.GetDiscipline(p.B) == VesselCellDiscipline.Bag;
+            if ((aCanSend && aIsBag) || (bCanSend && bIsBag))
+            {
+                bagHasMultiKindPipe = true;
+                break;
+            }
+        }
+        var kindSyms = BuildKindSymmetries(kCount, identityOnly: pinKindSymmetry || (kCount >= 2 && bagHasMultiKindPipe));
+
+        // 2. Partition cells by pinned port role, discipline, proxy, cap, and degree
+        var portIndexOfCell = new Dictionary<int, int>();
+        for (var pi = 0; pi < m.Port.Count; pi++)
+        {
+            if (m.Port[pi].Kind == VesselRefKind.Cell && !portIndexOfCell.ContainsKey(m.Port[pi].Index))
+                portIndexOfCell[m.Port[pi].Index] = pi;
+        }
+
+        var groups = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+        for (var ci = 0; ci < cCount; ci++)
+        {
+            var color = V4CellColor(m, nounRef, ci, portIndexOfCell);
+            if (!groups.TryGetValue(color, out var list))
+                groups[color] = list = [];
+            list.Add(ci);
+        }
+
+        // 3. Check symmetry budget BEFORE enumerating
+        long totalCellPerms = 1;
+        var orderedGroups = groups.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => kv.Value).ToList();
+        var exceeded = kindSyms.Count > maxSymmetries;
+        if (!exceeded)
+        {
+            foreach (var grp in orderedGroups)
+            {
+                for (var f = 2; f <= grp.Count; f++)
+                {
+                    totalCellPerms *= f;
+                    if (totalCellPerms * kindSyms.Count > maxSymmetries)
+                    {
+                        exceeded = true;
+                        break;
+                    }
+                }
+                if (exceeded) break;
+            }
+        }
+
+        if (exceeded)
+        {
+            var uid = Interlocked.Increment(ref _uniqueCounter);
+            var tag = $"U:{uid}:";
+            var idCells = Enumerable.Range(0, cCount).ToArray();
+            var idKinds = Enumerable.Range(0, kCount).ToArray();
+            var (rawStruct, _, _) = SerializeV4Canonical(m, nounRef, idCells, idKinds, includeState: false, goalParcelIds);
+            var (rawState, rawMap, rawGoals) = SerializeV4Canonical(m, nounRef, idCells, idKinds, includeState: true, goalParcelIds);
+            return new CanonicalBindingResult(
+                new VesselBodyKey(tag + rawStruct, tag + rawState, Unique: true),
+                rawMap,
+                rawGoals);
+        }
+
+        string? bestStruct = null;
+        string? bestFull = null;
+        Dictionary<int, int>? bestMap = null;
+        int[]? bestGoals = null;
+
+        var cellPerms = EnumerateGroupPermutations(orderedGroups, cCount);
+        foreach (var cPerm in cellPerms)
+        {
+            foreach (var kPerm in kindSyms)
+            {
+                var (sKey, _, _) = SerializeV4Canonical(m, nounRef, cPerm, kPerm, includeState: false, goalParcelIds);
+                var (fKey, idMap, mappedGoals) = SerializeV4Canonical(m, nounRef, cPerm, kPerm, includeState: true, goalParcelIds);
+                var cmpS = bestStruct is null ? -1 : string.CompareOrdinal(sKey, bestStruct);
+                if (cmpS < 0 || (cmpS == 0 && string.CompareOrdinal(fKey, bestFull) < 0))
+                {
+                    bestStruct = sKey;
+                    bestFull = fKey;
+                    bestMap = idMap;
+                    bestGoals = mappedGoals;
+                }
+            }
+        }
+
+        return new CanonicalBindingResult(
+            new VesselBodyKey(bestStruct ?? "", bestFull ?? "", Unique: false),
+            bestMap ?? new Dictionary<int, int>(),
+            bestGoals ?? []);
+    }
+
+    private static string V4CellColor(VesselMachine m, VesselNounRef nounRef, int ci, Dictionary<int, int> portIndex)
+    {
+        var px = FormatProxy(m, nounRef, ci);
+        var cap = m.Cap[ci]?.ToString() ?? "*";
+        var disc = m.GetDiscipline(ci) switch
+        {
+            VesselCellDiscipline.Fifo => 'F',
+            VesselCellDiscipline.Lifo => 'L',
+            _ => 'B'
+        };
+        var pIdx = portIndex.TryGetValue(ci, out var pi) ? pi : -1;
+        var outDeg = 0;
+        var inDeg = 0;
+        for (var pk = 0; pk < m.Pipes.Count; pk++)
+        {
+            if (m.Pipes[pk].A == ci) outDeg++;
+            if (m.Pipes[pk].B == ci) inDeg++;
+        }
+        return $"p{pIdx}|x{px}|d{disc}|c{cap}|o{outDeg}|i{inDeg}";
+    }
+
+    private static (string Serialized, Dictionary<int, int> IdMap, int[] MappedGoals) SerializeV4Canonical(
+        VesselMachine m,
+        VesselNounRef nounRef,
+        int[] newCellForOld,
+        int[] newKindForOld,
+        bool includeState,
+        IReadOnlyList<int> goalParcelIds)
+    {
+        var cCount = m.Cap.Count;
+        var kCount = m.KindCount;
+        var oldCellForNew = new int[cCount];
+        for (var oldC = 0; oldC < cCount; oldC++)
+            oldCellForNew[newCellForOld[oldC]] = oldC;
+
+        var idMap = new Dictionary<int, int>();
+        var nextCanonId = 1;
+
+        int AlphaRename(int rawId)
+        {
+            if (rawId <= 0) return 0; // Anonymous 0 ALWAYS stays fixed at 0!
+            if (!idMap.TryGetValue(rawId, out var cid))
+            {
+                cid = nextCanonId++;
+                idMap[rawId] = cid;
+            }
+            return cid;
+        }
+
+        var sb = new StringBuilder();
+        sb.Append("O").Append(m.Orient).Append("|K").Append(kCount).Append("|C");
+        for (var nc = 0; nc < cCount; nc++)
+        {
+            var oc = oldCellForNew[nc];
+            var disc = m.GetDiscipline(oc);
+            var dChar = disc switch
+            {
+                VesselCellDiscipline.Fifo => 'F',
+                VesselCellDiscipline.Lifo => 'L',
+                _ => 'B'
+            };
+
+            sb.Append('(');
+            if (m.Proxy.TryGetValue(oc, out var ep))
+            {
+                sb.Append(FormatProxy(m, nounRef, oc));
+                if (!ep.Formal)
+                {
+                    // Default implicit bound proxy map to identity [0..kCount-1] so kPerm never aliases!
+                    var pmap = m.ProxyKindMaps.TryGetValue(oc, out var explicitMap) && explicitMap.Length >= kCount
+                        ? explicitMap
+                        : Enumerable.Range(0, kCount).ToArray();
+                    var remappedMap = new int[kCount];
+                    for (var ok = 0; ok < kCount; ok++)
+                        remappedMap[newKindForOld[ok]] = pmap[ok];
+                    sb.Append('[').Append(string.Join(",", remappedMap)).Append(']');
+                }
+            }
+            else if (m.Cap[oc] is null)
+            {
+                sb.Append('*');
+            }
+            else
+            {
+                sb.Append(m.Cap[oc]!.Value).Append(dChar);
+                if (includeState)
+                {
+                    if (disc == VesselCellDiscipline.Bag)
+                    {
+                        var rawVec = m.GetInitialVec(oc);
+                        var remappedVec = new int[kCount];
+                        for (var ok = 0; ok < kCount; ok++)
+                            remappedVec[newKindForOld[ok]] = rawVec[ok];
+                        sb.Append(':').Append(string.Join(",", remappedVec));
+                    }
+                    else
+                    {
+                        sb.Append(":[");
+                        var list = m.GetInitialParcels(oc);
+                        for (var slot = 0; slot < list.Count; slot++)
+                        {
+                            if (slot > 0) sb.Append(',');
+                            var p = list[slot];
+                            var cid = AlphaRename(p.Id);
+                            var ck = newKindForOld[p.Kind];
+                            sb.Append(cid).Append('#').Append(ck);
+                        }
+                        sb.Append(']');
+                    }
+                }
+            }
+            sb.Append(')');
+        }
+
+        // Pins (sorted undirected pairs)
+        sb.Append("|J");
+        var remappedPins = m.Pins
+            .Select(pin =>
+            {
+                var a = newCellForOld[pin.A];
+                var b = newCellForOld[pin.B];
+                return a <= b ? (a, b) : (b, a);
+            })
+            .OrderBy(p => p.Item1)
+            .ThenBy(p => p.Item2);
+        foreach (var (a, b) in remappedPins)
+            sb.Append('(').Append(a).Append('-').Append(b).Append(')');
+
+        // Pipes (preserve pipe index order since _orot/_irot depend on it!)
+        sb.Append("|P");
+        for (var pk = 0; pk < m.Pipes.Count; pk++)
+        {
+            var p = m.Pipes[pk];
+            var remappedMask = 0;
+            var rawMask = m.GetPipeMask(pk);
+            for (var ok = 0; ok < kCount; ok++)
+            {
+                if (((rawMask >> ok) & 1) != 0)
+                    remappedMask |= 1 << newKindForOld[ok];
+            }
+            sb.Append('(').Append(newCellForOld[p.A]).Append('-').Append(newCellForOld[p.B])
+              .Append('w').Append(p.Width).Append('c').Append(p.Cost)
+              .Append('s').Append(p.Spare ? 1 : 0).Append('a').Append(p.Active ? 1 : 0)
+              .Append('n').Append(p.Neg ? 1 : 0)
+              .Append('u').Append(p.Use is VesselRef u ? RemapRef(u, newCellForOld).ToString() : "")
+              .Append('g').Append(string.Join(",", p.Gates.Select(g => $"{RemapRef(g.Ref, newCellForOld)}:{(g.Certain ? 1 : 0)}:{g.Mask}")))
+              .Append('r').Append(p.Recruit is null ? "" : string.Join(",", p.Recruit.Select(g => $"{RemapRef(g.Ref, newCellForOld)}:{(g.Certain ? 1 : 0)}:{g.Mask}")))
+              .Append('#').Append(remappedMask).Append(')');
+        }
+
+        // Landmarks (preserving index order + Edge + AtomKind/ThresholdKind)
+        sb.Append("|L");
+        for (var mkIdx = 0; mkIdx < m.Marks.Count; mkIdx++)
+        {
+            var mk = m.Marks[mkIdx];
+            sb.Append('(').Append((int)mk.Kind).Append(':');
+            if (mk.Kind == VesselMarkKind.Open)
+            {
+                sb.Append(mk.Support);
+            }
+            else if (mk.Kind == VesselMarkKind.Path)
+            {
+                sb.Append(newCellForOld[mk.PathCell!.Value]);
+            }
+            else
+            {
+                if (mk.AtomKind is int ak && AtomCellIndex(mk.Atom) is int ac)
+                    sb.Append('n').Append(newCellForOld[ac]).Append('#').Append(newKindForOld[ak]);
+                else
+                    sb.Append(RemapAtom(mk.Atom!, newCellForOld));
+
+                sb.Append('=');
+                if (mk.ThresholdKind is int tk && AtomCellIndex(mk.MarkAtom) is int tc)
+                    sb.Append('n').Append(newCellForOld[tc]).Append('#').Append(newKindForOld[tk]);
+                else if (mk.MarkAtom is not null)
+                    sb.Append(RemapAtom(mk.MarkAtom, newCellForOld));
+                else
+                    sb.Append(mk.MarkInt!.Value);
+
+                sb.Append('h').Append(mk.Resolution);
+                sb.Append('e').Append(mk.Edge is int ed ? ed.ToString() : "_");
+            }
+            sb.Append(')');
+        }
+
+        // Goals
+        sb.Append("|G");
+        foreach (var g in m.Goals)
+            sb.Append('(').Append(RemapRef(g.Ref, newCellForOld)).Append(':').Append(g.Want).Append(')');
+
+        // Joins
+        sb.Append("|A");
+        foreach (var j in m.Joins)
+            sb.Append('(').Append(RemapRef(j.R0, newCellForOld)).Append(',').Append(RemapRef(j.R1, newCellForOld)).Append(',').Append(RemapRef(j.R2, newCellForOld)).Append(':').Append(j.Threshold).Append(')');
+
+        // Ports
+        sb.Append("|O");
+        foreach (var r in m.Port)
+        {
+            if (r.Kind == VesselRefKind.Cell)
+                sb.Append('c').Append(newCellForOld[r.Index]).Append(',');
+            else
+                sb.Append(r).Append(',');
+        }
+
+        // Sockets
+        sb.Append("|K");
+        foreach (var s in m.Sockets)
+        {
+            if (s.Formal) sb.Append("(?)");
+            else if (nounRef.Contains(s.Peer)) sb.Append("(INT:").Append(s.Peer - nounRef.FirstMachine).Append('.').Append(s.Lane).Append(')');
+            else sb.Append("(EXT:W)");
+        }
+
+        // Joint goal-parcel handle transport (only in State when caller provided handles)
+        var mappedGoals = new int[goalParcelIds.Count];
+        if (includeState && goalParcelIds.Count > 0)
+        {
+            var unseenPosMap = new Dictionary<int, int>();
+            var nextUnseen = -1;
+            sb.Append("|H");
+            for (var gi = 0; gi < goalParcelIds.Count; gi++)
+            {
+                var raw = goalParcelIds[gi];
+                if (gi > 0) sb.Append(',');
+                if (raw == 0)
+                {
+                    mappedGoals[gi] = 0;
+                    sb.Append('0');
+                }
+                else if (raw < 0)
+                {
+                    mappedGoals[gi] = int.MinValue;
+                    sb.Append("INV");
+                }
+                else if (idMap.TryGetValue(raw, out var found))
+                {
+                    mappedGoals[gi] = found;
+                    sb.Append(found);
+                }
+                else
+                {
+                    if (!unseenPosMap.TryGetValue(raw, out var uRank))
+                    {
+                        uRank = nextUnseen--;
+                        unseenPosMap[raw] = uRank;
+                    }
+                    mappedGoals[gi] = uRank;
+                    sb.Append(uRank);
+                }
+            }
+        }
+
+        return (sb.ToString(), idMap, mappedGoals);
+    }
+
+    private static List<int[]> BuildKindSymmetries(int kCount, bool identityOnly)
+    {
+        var list = new List<int[]>();
+        if (identityOnly || kCount <= 1)
+        {
+            list.Add(Enumerable.Range(0, kCount).ToArray());
+            return list;
+        }
+        var arr = Enumerable.Range(0, kCount).ToArray();
+        PermuteList(arr, 0, list);
+        return list;
+    }
+
+    private static List<int[]> EnumerateGroupPermutations(List<List<int>> groups, int cCount)
+    {
+        var result = new List<int[]>();
+        var current = new int[cCount];
+
+        void Recurse(int gi, int slotOffset)
+        {
+            if (gi == groups.Count)
+            {
+                result.Add((int[])current.Clone());
+                return;
+            }
+            var grp = groups[gi];
+            var perms = new List<int[]>();
+            PermuteList(grp.ToArray(), 0, perms);
+            foreach (var p in perms)
+            {
+                for (var i = 0; i < p.Length; i++)
+                    current[p[i]] = slotOffset + i;
+                Recurse(gi + 1, slotOffset + grp.Count);
+            }
+        }
+
+        Recurse(0, 0);
+        return result;
+    }
+
+    private static void PermuteList(int[] arr, int start, List<int[]> output)
+    {
+        if (start == arr.Length - 1)
+        {
+            output.Add((int[])arr.Clone());
+            return;
+        }
+        for (var i = start; i < arr.Length; i++)
+        {
+            (arr[start], arr[i]) = (arr[i], arr[start]);
+            PermuteList(arr, start + 1, output);
+            (arr[start], arr[i]) = (arr[i], arr[start]);
+        }
     }
 }

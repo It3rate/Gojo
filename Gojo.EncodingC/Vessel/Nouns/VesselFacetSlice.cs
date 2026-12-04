@@ -18,7 +18,7 @@ public enum VesselPortDir
     Out
 }
 
-public sealed record VesselSlicePort(VesselPortKind Kind, VesselPortDir Dir);
+public sealed record VesselSlicePort(VesselPortKind Kind, VesselPortDir Dir, IReadOnlyList<int>? KindMap = null);
 
 /// <summary>Distinguishes physical contextual reuse on a whole concrete body from abstract/metaphorical slice transfer
 /// with zero source-domain physical instance.</summary>
@@ -179,6 +179,11 @@ public static class VesselSliceCompile
         VesselFlowTerm ft => ft.Machine >= 0 && ft.Machine < driverCount
             && ft.CounterpartOwners.All(m => m >= 0 && m < driverCount)
             && ft.PipeOwners.All(m => m >= 0 && m < driverCount),
+        VesselParcelAtClause pa => pa.Machine >= 0 && pa.Machine < driverCount,
+        VesselParcelDeliveredClause pd => pd.Machine >= 0 && pd.Machine < driverCount
+            && pd.CounterpartOwners.All(m => m >= 0 && m < driverCount)
+            && pd.PipeOwners.All(m => m >= 0 && m < driverCount),
+        VesselOrderClause oc => oc.Machine >= 0 && oc.Machine < driverCount,
         VesselPhaseGoalClause pc => pc.Projection.Lanes.Count > 0
             && pc.Projection.Lanes.All(l => l.Machine >= 0 && l.Machine < driverCount),
         VesselExpectationGoalClause ec => ec.Projection.Lanes.Count > 0
@@ -196,7 +201,10 @@ public static class VesselSliceCompile
             var s = slice.PortSlots[i];
             sb.Append((int)p.Kind).Append('.').Append((int)p.Dir)
               .Append('@').Append(s.DriverMachine).Append('.').Append((int)s.Kind).Append('.').Append(s.Index)
-              .Append(s.DriverPublishes ? 'P' : 'F').Append(',');
+              .Append(s.DriverPublishes ? 'P' : 'F');
+            if (p.KindMap is { Count: > 0 } km)
+                sb.Append('[').Append(string.Join(",", km)).Append(']');
+            sb.Append(',');
         }
         sb.Append("|DRV:").Append(VesselText.Write(slice.Drivers, slice.Response.Ticks));
         if (slice.Response.Focus is { } focus)
@@ -237,11 +245,21 @@ public static class VesselSliceCompile
     private static string SerializeClause(VesselGoalClause cl) => cl switch
     {
         VesselCountClause cc =>
-            $"C({cc.Lane.Machine}.{(int)cc.Lane.Ref.Kind}.{cc.Lane.Ref.Index},[{cc.Window.First}..{cc.Window.Last}],{cc.Min},{cc.Max},{(int)cc.Quantifier})",
+            cc.Lane.Kind is int ck
+                ? $"C({cc.Lane.Machine}.{(int)cc.Lane.Ref.Kind}.{cc.Lane.Ref.Index}#{ck},[{cc.Window.First}..{cc.Window.Last}],{cc.Min},{cc.Max},{(int)cc.Quantifier})"
+                : $"C({cc.Lane.Machine}.{(int)cc.Lane.Ref.Kind}.{cc.Lane.Ref.Index},[{cc.Window.First}..{cc.Window.Last}],{cc.Min},{cc.Max},{(int)cc.Quantifier})",
         VesselWordClause wc =>
             $"W({wc.Lane.Machine}.{(int)wc.Lane.Ref.Kind}.{wc.Lane.Ref.Index},[{wc.Window.First}..{wc.Window.Last}],{wc.WantMask},{wc.Certain},{(int)wc.Quantifier})",
         VesselFlowTerm ft =>
-            $"F({ft.Machine}.{ft.Cell},{ft.Direction},[{ft.Window.First}..{ft.Window.Last}],{ft.MinAccepted},{ft.MaxAccepted},[{string.Join(",", ft.CounterpartOwners)}],[{string.Join(",", ft.PipeOwners)}])",
+            ft.Kind is int fk
+                ? $"F({ft.Machine}.{ft.Cell}#{fk},{ft.Direction},[{ft.Window.First}..{ft.Window.Last}],{ft.MinAccepted},{ft.MaxAccepted},[{string.Join(",", ft.CounterpartOwners)}],[{string.Join(",", ft.PipeOwners)}])"
+                : $"F({ft.Machine}.{ft.Cell},{ft.Direction},[{ft.Window.First}..{ft.Window.Last}],{ft.MinAccepted},{ft.MaxAccepted},[{string.Join(",", ft.CounterpartOwners)}],[{string.Join(",", ft.PipeOwners)}])",
+        VesselParcelAtClause pa =>
+            $"PA({pa.Machine}.{pa.Cell},p{pa.ParcelId},[{pa.Window.First}..{pa.Window.Last}],{pa.Present},{pa.DepthFromHead},{(int)pa.Quantifier},{pa.SeedPart})",
+        VesselParcelDeliveredClause pd =>
+            $"PD({pd.Machine}.{pd.Cell},p{pd.ParcelId},{pd.Direction},[{pd.Window.First}..{pd.Window.Last}],{pd.Expected},{pd.RequireRetained},[{string.Join(",", pd.CounterpartOwners)}],[{string.Join(",", pd.PipeOwners)}],{pd.SeedPart})",
+        VesselOrderClause oc =>
+            $"ORD({oc.Machine}.{oc.Cell},[{string.Join(",", oc.ExpectedParcelIds)}],{oc.Direction},[{oc.Window.First}..{oc.Window.Last}],{oc.ExactSequence})",
         VesselPhaseGoalClause pc =>
             $"P({SerializeProjection(pc.Projection)},{pc.Contract.Occurrence.Lane}:{pc.Contract.Occurrence.YesMask},{pc.Contract.Consequent.Lane}:{pc.Contract.Consequent.YesMask}," +
             $"F[{string.Join(",", pc.Contract.Forbidden.Select(s => $"{(int)s.Occurrence}.{(int)s.Consequent}"))}]," +

@@ -12,7 +12,11 @@ public sealed record VesselHarnessRunResult(
     VesselPathCertificate? DrivenCert,
     VesselPathCertificate? ControlCert,
     IReadOnlyList<int> ComposedBodyMachineIndices,
-    bool ContainsAnySourceMachine);
+    bool ContainsAnySourceMachine)
+{
+    public IReadOnlyList<VesselStructuralRefusal> StitchRefusals { get; init; } = [];
+    public bool CallerUntouched { get; init; } = true;
+}
 
 /// <summary>Result of a post-load-removal recovery &amp; refill persistence probe (distinguishing latched <c>P~</c> rupture
 /// from both a transient stateless gate AND a pre-existing leak via a matched no-load refill control).</summary>
@@ -40,13 +44,30 @@ public static class VesselHarness
         IVesselReplayMeter? meter = null,
         IReadOnlySet<VesselMachine>? forbiddenSourceMachines = null)
     {
+        var callerAll = new List<VesselMachine>(sceneMachines.Count + slice.Drivers.Count);
+        callerAll.AddRange(sceneMachines);
+        callerAll.AddRange(slice.Drivers);
+        var safeTicks = slice.Response.Ticks > 0 ? slice.Response.Ticks : 1;
+        var beforeText = callerAll.Count > 0 ? VesselText.Write(callerAll, safeTicks) : "";
+        var beforeLiveFp = VesselCertify.FingerprintLiveStates(callerAll);
+        var beforeStates = callerAll.Select(m => m.State).ToArray();
+
+        bool CheckUntouched()
+        {
+            if (callerAll.Count > 0 && VesselText.Write(callerAll, safeTicks) != beforeText) return false;
+            if (VesselCertify.FingerprintLiveStates(callerAll) != beforeLiveFp) return false;
+            for (var i = 0; i < callerAll.Count; i++)
+                if (!ReferenceEquals(callerAll[i].State, beforeStates[i])) return false;
+            return true;
+        }
+
         var compiled = VesselSliceCompile.Compile(slice);
         if (compiled.Status != VesselSliceCompileStatus.Valid)
         {
             return new VesselHarnessRunResult(
                 VesselSliceCompileStatus.NoContract, useMode,
                 new VesselSliceClassification(VesselAffordance.Untested, false, null, [], null, false, -1),
-                null, null, [], ContainsAnySourceMachine: false);
+                null, null, [], ContainsAnySourceMachine: false) { CallerUntouched = CheckUntouched() };
         }
 
         if (binding.PortLanes.Count != slice.Ports.Count
@@ -57,7 +78,7 @@ public static class VesselHarness
             return new VesselHarnessRunResult(
                 VesselSliceCompileStatus.Valid, useMode,
                 new VesselSliceClassification(VesselAffordance.Untested, false, null, [], null, false, -1),
-                null, null, [], ContainsAnySourceMachine: false);
+                null, null, [], ContainsAnySourceMachine: false) { CallerUntouched = CheckUntouched() };
         }
 
         // Compute forbidden source structural keys (checking both reference AND structural key so cloned source bodies cannot slip into Abstract!)
@@ -112,7 +133,7 @@ public static class VesselHarness
         }
 
         // 1. Port-kind preflight (zero recordings spent on port-kind mismatch!)
-        var bindings = new List<VesselPartBinding>(slice.Ports.Count);
+        var flatBindings = new List<VesselBinding>(slice.Ports.Count);
         var bodyRev = VesselProject.WorldRevisionOf(bodyMachines, slice.Response.Ticks, []);
         for (var pi = 0; pi < slice.Ports.Count; pi++)
         {
@@ -123,6 +144,8 @@ public static class VesselHarness
 
             var bm = bodyMachines[localM];
             var slot = slice.PortSlots[pi];
+            var kmap = slice.Ports[pi].KindMap;
+            var driverAbs = bodyCount + slot.DriverMachine;
 
             if (slot.DriverPublishes)
             {
@@ -130,17 +153,14 @@ public static class VesselHarness
                 {
                     if (lane < 0 || lane >= bm.Sockets.Count || !bm.Sockets[lane].Formal)
                         return PortKindMismatchResult(useMode, slice.Response.Ticks, scope, readied, bodyCount, containsSource, bodyRev);
-                    bindings.Add(new VesselPartBinding(
-                        Part: 0, Machine: localM, Kind: VesselSlotKind.Socket, Slot: lane,
-                        PeerPart: 1, PeerMachine: slot.DriverMachine, PeerLane: slot.Index));
+                    flatBindings.Add(new VesselBinding(localM, VesselSlotKind.Socket, lane, driverAbs, slot.Index));
                 }
                 else
                 {
                     if (!bm.Proxy.TryGetValue(lane, out var ep) || !ep.Formal)
                         return PortKindMismatchResult(useMode, slice.Response.Ticks, scope, readied, bodyCount, containsSource, bodyRev);
-                    bindings.Add(new VesselPartBinding(
-                        Part: 0, Machine: localM, Kind: VesselSlotKind.Proxy, Slot: lane,
-                        PeerPart: 1, PeerMachine: slot.DriverMachine, PeerLane: slot.Index));
+                    var inv = InvertIfBijection(kmap, bm.KindCount, slice.Drivers[slot.DriverMachine].KindCount);
+                    flatBindings.Add(new VesselBinding(localM, VesselSlotKind.Proxy, lane, driverAbs, slot.Index, KindMap: inv));
                 }
             }
             else
@@ -155,25 +175,37 @@ public static class VesselHarness
                 if (slice.Ports[pi].Kind == VesselPortKind.Signal && isMaterial)
                     return PortKindMismatchResult(useMode, slice.Response.Ticks, scope, readied, bodyCount, containsSource, bodyRev);
 
-                bindings.Add(new VesselPartBinding(
-                    Part: 1, Machine: slot.DriverMachine, Kind: slot.Kind, Slot: slot.Index,
-                    PeerPart: 0, PeerMachine: localM, PeerLane: lane));
+                flatBindings.Add(new VesselBinding(driverAbs, slot.Kind, slot.Index, localM, lane, KindMap: kmap));
             }
         }
 
-        // 2. Compose whole body (part 0) + drivers (part 1) via VesselAssemble.Combine
+        // 2. Compose whole body (part 0) + drivers (part 1) via VesselAssemble.Place + VesselStitch.StitchWithRebase
         var bodyAsm = VesselAssembly.Of(bodyMachines);
         var driverAsm = VesselAssembly.Of(slice.Drivers);
-        var combined = VesselAssemble.Combine([bodyAsm, driverAsm], bindings);
-        if (combined.Assembly is null || combined.Refusals.Count > 0)
+        var placed = VesselAssemble.Place([bodyAsm, driverAsm]);
+        if (placed.Assembly is not { } flat || placed.Refusals.Count > 0)
         {
             return new VesselHarnessRunResult(
                 VesselSliceCompileStatus.Valid, useMode,
                 new VesselSliceClassification(VesselAffordance.Untested, false, null, [], null, false, -1),
-                null, null, Enumerable.Range(0, bodyCount).ToArray(), containsSource);
+                null, null, Enumerable.Range(0, bodyCount).ToArray(), containsSource) { CallerUntouched = CheckUntouched() };
         }
 
-        var composedAsm = combined.Assembly;
+        var stitched = VesselStitch.StitchWithRebase(flat.Machines, flatBindings);
+        if (stitched.Machines is null || stitched.Refusals.Count > 0)
+        {
+            return new VesselHarnessRunResult(
+                VesselSliceCompileStatus.Valid, useMode,
+                new VesselSliceClassification(VesselAffordance.Untested, false, null, [], null, false, -1),
+                null, null, Enumerable.Range(0, bodyCount).ToArray(), containsSource)
+            {
+                StitchRefusals = stitched.StructuredRefusals,
+                CallerUntouched = CheckUntouched()
+            };
+        }
+
+        var composedAsm = new VesselAssembly(stitched.Machines, flat.Witness with { Seams = stitched.Witness });
+        var idMaps = stitched.OldToNewParcelIds;
 
         // Snapshot pre-run dormant spares and body-owned exterior cells (indices 0..bodyCount-1)
         var preDormantSpares = new HashSet<(int Machine, int Pipe)>();
@@ -217,10 +249,13 @@ public static class VesselHarness
         {
             for (var i = 0; i < protectedClauses.Count; i++)
             {
-                protClauses.Add(protectedClauses[i]);
+                var rebasedP = idMaps is not null
+                    ? RebaseComposedClauseIds(protectedClauses[i], idMaps)
+                    : protectedClauses[i];
+                protClauses.Add(rebasedP);
                 protSites.Add(protectedSites is not null && i < protectedSites.Count
                     ? protectedSites[i]
-                    : ExtractClauseSite(protectedClauses[i]));
+                    : ExtractClauseSite(rebasedP));
             }
         }
 
@@ -236,7 +271,7 @@ public static class VesselHarness
         {
             var caseClauses = new List<VesselGoalClause>(gc.Clauses.Count + normClauses.Count + protClauses.Count);
             foreach (var cl in gc.Clauses)
-                caseClauses.Add(RebaseClause(cl, bodyCount));
+                caseClauses.Add(RebaseClause(cl, bodyCount, idMaps));
             var respCount = caseClauses.Count;
             var nStart = caseClauses.Count;
             caseClauses.AddRange(normClauses);
@@ -266,7 +301,7 @@ public static class VesselHarness
         if (slice.Response.Focus is { } f)
         {
             rebasedFocus = new VesselProjection(
-                f.Lanes.Select(l => new VesselLaneRef(l.Machine + bodyCount, l.Ref)).ToArray(),
+                f.Lanes.Select(l => l with { Machine = l.Machine + bodyCount }).ToArray(),
                 f.Passages?.Select(p => p with { Machine = p.Machine + bodyCount }).ToArray());
         }
 
@@ -281,7 +316,7 @@ public static class VesselHarness
             return new VesselHarnessRunResult(
                 VesselSliceCompileStatus.Valid, useMode,
                 new VesselSliceClassification(VesselAffordance.Untested, false, null, [], null, MeterExhausted: true, -1),
-                drivenCert, null, Enumerable.Range(0, bodyCount).ToArray(), containsSource);
+                drivenCert, null, Enumerable.Range(0, bodyCount).ToArray(), containsSource) { CallerUntouched = CheckUntouched() };
         }
 
         var controlCert = VesselCertify.Path(composedAsm.Machines, VesselPath.Empty, controlGoal, composedAsm, meter);
@@ -291,11 +326,12 @@ public static class VesselHarness
             normSites, protSites,
             preDormantSpares, bodyExteriors,
             bodyCount, horizon, scope, readied,
-            drivenGoal: drivenGoal);
+            drivenGoal: drivenGoal,
+            protectedClauses: protClauses);
 
         return new VesselHarnessRunResult(
             VesselSliceCompileStatus.Valid, useMode, cls, drivenCert, controlCert,
-            Enumerable.Range(0, bodyCount).ToArray(), containsSource);
+            Enumerable.Range(0, bodyCount).ToArray(), containsSource) { CallerUntouched = CheckUntouched() };
     }
 
     /// <summary>Tests whether a damage event persists after load removal relative to a matched no-load refill control:
@@ -371,7 +407,7 @@ public static class VesselHarness
         return new VesselRecoveryProbeResult(drivenLoss > controlLoss, Unresolved: false, MeterExhausted: false, cert);
     }
 
-    private static VesselMachine CloneAndRebaseBodyMachine(VesselMachine src, VesselNounRef range)
+    internal static VesselMachine CloneAndRebaseBodyMachine(VesselMachine src, VesselNounRef range)
     {
         var copy = src.Clone();
         // Rebase internal seams to [0..range.MachineCount-1]; turn external seams outside range into Formal!
@@ -380,9 +416,15 @@ public static class VesselHarness
             var ep = copy.Proxy[ci];
             if (ep.Formal)
                 continue;
-            copy.Proxy[ci] = range.Contains(ep.Peer)
-                ? new VesselEndpoint(ep.Peer - range.FirstMachine, ep.Lane)
-                : VesselEndpoint.Unbound;
+            if (range.Contains(ep.Peer))
+            {
+                copy.Proxy[ci] = new VesselEndpoint(ep.Peer - range.FirstMachine, ep.Lane);
+            }
+            else
+            {
+                copy.Proxy[ci] = VesselEndpoint.Unbound;
+                copy.ProxyKindMaps.Remove(ci);
+            }
         }
         for (var si = 0; si < copy.Sockets.Count; si++)
         {
@@ -413,36 +455,130 @@ public static class VesselHarness
             null, null, Enumerable.Range(0, bodyCount).ToArray(), containsSource);
     }
 
-    internal static VesselGoalClause RebaseClause(VesselGoalClause cl, int offset) => cl switch
+    internal static VesselGoalClause RebaseClause(
+        VesselGoalClause cl,
+        int offset,
+        IReadOnlyList<IReadOnlyDictionary<int, int>>? perPartMaps = null)
     {
-        VesselCountClause cc => cc with { Lane = new VesselLaneRef(cc.Lane.Machine + offset, cc.Lane.Ref) },
-        VesselWordClause wc => wc with { Lane = new VesselLaneRef(wc.Lane.Machine + offset, wc.Lane.Ref) },
-        VesselFlowTerm ft => ft with
+        int MapDriver(int id, int? driverSeedPart) => perPartMaps is null
+            ? id
+            : MapStrict(id, driverSeedPart is int sp ? sp + offset : null, offset, perPartMaps.Count, perPartMaps);
+
+        return cl switch
         {
-            Machine = ft.Machine + offset,
-            CounterpartOwners = ft.CounterpartOwners.Select(m => m + offset).ToArray(),
-            PipeOwners = ft.PipeOwners.Select(m => m + offset).ToArray()
-        },
-        VesselPhaseGoalClause pc => pc with
+            VesselCountClause cc => cc with { Lane = cc.Lane with { Machine = cc.Lane.Machine + offset } },
+            VesselWordClause wc => wc with { Lane = wc.Lane with { Machine = wc.Lane.Machine + offset } },
+            VesselFlowTerm ft => ft with
+            {
+                Machine = ft.Machine + offset,
+                CounterpartOwners = ft.CounterpartOwners.Select(m => m + offset).ToArray(),
+                PipeOwners = ft.PipeOwners.Select(m => m + offset).ToArray()
+            },
+            VesselParcelAtClause pa => pa with
+            {
+                Machine = pa.Machine + offset,
+                ParcelId = MapDriver(pa.ParcelId, pa.SeedPart)
+            },
+            VesselParcelDeliveredClause pd => pd with
+            {
+                Machine = pd.Machine + offset,
+                ParcelId = MapDriver(pd.ParcelId, pd.SeedPart),
+                CounterpartOwners = pd.CounterpartOwners.Select(m => m + offset).ToArray(),
+                PipeOwners = pd.PipeOwners.Select(m => m + offset).ToArray()
+            },
+            VesselOrderClause oc => oc with
+            {
+                Machine = oc.Machine + offset,
+                ExpectedParcelIds = oc.ExpectedParcelIds.Select((id, idx) =>
+                    MapDriver(id, oc.SeedParts is not null && idx < oc.SeedParts.Count ? oc.SeedParts[idx] : null)).ToArray()
+            },
+            VesselPhaseGoalClause pc => pc with
+            {
+                Projection = new VesselProjection(
+                    pc.Projection.Lanes.Select(l => l with { Machine = l.Machine + offset }).ToArray(),
+                    pc.Projection.Passages?.Select(p => p with { Machine = p.Machine + offset }).ToArray())
+            },
+            VesselExpectationGoalClause ec => ec with
+            {
+                Projection = new VesselProjection(
+                    ec.Projection.Lanes.Select(l => l with { Machine = l.Machine + offset }).ToArray(),
+                    ec.Projection.Passages?.Select(p => p with { Machine = p.Machine + offset }).ToArray())
+            },
+            _ => cl
+        };
+    }
+
+    private static VesselGoalClause RebaseComposedClauseIds(
+        VesselGoalClause clause,
+        IReadOnlyList<IReadOnlyDictionary<int, int>> perPartMaps)
+    {
+        int MapComposed(int id, int? seedPart) =>
+            MapStrict(id, seedPart, 0, perPartMaps.Count, perPartMaps);
+
+        return clause switch
         {
-            Projection = new VesselProjection(
-                pc.Projection.Lanes.Select(l => new VesselLaneRef(l.Machine + offset, l.Ref)).ToArray(),
-                pc.Projection.Passages?.Select(p => p with { Machine = p.Machine + offset }).ToArray())
-        },
-        VesselExpectationGoalClause ec => ec with
+            VesselParcelAtClause pa => pa with { ParcelId = MapComposed(pa.ParcelId, pa.SeedPart) },
+            VesselParcelDeliveredClause pd => pd with { ParcelId = MapComposed(pd.ParcelId, pd.SeedPart) },
+            VesselOrderClause oc => oc with
+            {
+                ExpectedParcelIds = oc.ExpectedParcelIds.Select((id, idx) =>
+                    MapComposed(id, oc.SeedParts is not null && idx < oc.SeedParts.Count ? oc.SeedParts[idx] : null)).ToArray()
+            },
+            _ => clause
+        };
+    }
+
+    /// <summary>Rebases one positive handle strictly from its seed part; returns <c>-1</c> (forcing AbsentRole)
+    /// when missing or ambiguous across multiple parts — NEVER passes through a raw colliding ID!</summary>
+    private static int MapStrict(
+        int rawId,
+        int? explicitPart,
+        int partStart,
+        int partEndExclusive,
+        IReadOnlyList<IReadOnlyDictionary<int, int>> perPartMaps)
+    {
+        if (rawId == 0) return 0;
+        if (rawId < 0) return -1;
+        if (explicitPart is int ep)
         {
-            Projection = new VesselProjection(
-                ec.Projection.Lanes.Select(l => new VesselLaneRef(l.Machine + offset, l.Ref)).ToArray(),
-                ec.Projection.Passages?.Select(p => p with { Machine = p.Machine + offset }).ToArray())
-        },
-        _ => cl
-    };
+            if (ep < partStart || ep >= partEndExclusive || ep >= perPartMaps.Count) return -1;
+            return perPartMaps[ep].TryGetValue(rawId, out var direct) ? direct : -1;
+        }
+        int? found = null;
+        for (var p = partStart; p < partEndExclusive && p < perPartMaps.Count; p++)
+        {
+            if (perPartMaps[p].TryGetValue(rawId, out var mapped))
+            {
+                if (found is not null) return -1; // Ambiguous across multiple parts -> must specify SeedPart!
+                found = mapped;
+            }
+        }
+        return found ?? -1;
+    }
+
+    internal static IReadOnlyList<int>? InvertIfBijection(IReadOnlyList<int>? driverToBody, int bodyK, int driverK)
+    {
+        if (driverToBody is null || driverK != bodyK || driverToBody.Count != driverK)
+            return driverToBody;
+        var inv = new int[bodyK];
+        Array.Fill(inv, -1);
+        for (var dk = 0; dk < driverK; dk++)
+        {
+            var bk = driverToBody[dk];
+            if (bk < 0 || bk >= bodyK || inv[bk] != -1) return driverToBody;
+            inv[bk] = dk;
+        }
+        return inv;
+    }
 
     private static VesselLaneRef ExtractClauseSite(VesselGoalClause cl) => cl switch
     {
         VesselCountClause cc => cc.Lane,
         VesselWordClause wc => wc.Lane,
-        VesselFlowTerm ft => new VesselLaneRef(ft.Machine, new VesselRef(VesselRefKind.Cell, ft.Cell ?? 0)),
+        VesselFlowTerm ft => new VesselLaneRef(ft.Machine, new VesselRef(VesselRefKind.Cell, ft.Cell ?? 0), ft.Kind),
+        VesselParcelAtClause pa => new VesselLaneRef(pa.Machine, new VesselRef(VesselRefKind.Cell, pa.Cell)),
+        VesselParcelDeliveredClause pd => new VesselLaneRef(pd.Machine, new VesselRef(VesselRefKind.Cell, pd.Cell ?? 0)),
+        VesselOrderClause oc => new VesselLaneRef(oc.Machine, new VesselRef(VesselRefKind.Cell, oc.Cell ?? 0)),
         VesselExpectationGoalClause ec when ec.Projection.Lanes.Count > 0 => ec.Projection.Lanes[0],
         VesselPhaseGoalClause pc when pc.Projection.Lanes.Count > 0 => pc.Projection.Lanes[0],
         _ => new VesselLaneRef(0, new VesselRef(VesselRefKind.Cell, 0))

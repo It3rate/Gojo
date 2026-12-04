@@ -2,12 +2,21 @@ using System.Text.RegularExpressions;
 
 namespace Gojo.Encoding.Core.Vessel;
 
-public sealed class VesselMachine
+public sealed partial class VesselMachine
 {
     public int Orient { get; set; }
+    public int KindCount { get; set; } = 1;
     public List<int?> Cap { get; set; } = []; // null == exterior (*)
     public List<int> InitialN { get; set; } = [];
     public Dictionary<int, VesselEndpoint> Proxy { get; set; } = [];
+    /// <summary>Sparse V4 per-cell initial kind vectors (absent on K=1 Bag cells; derived from <see cref="InitialN"/>).</summary>
+    public Dictionary<int, int[]> InitialVec { get; set; } = [];
+    /// <summary>Sparse V4 per-cell ordering disciplines (absent = <see cref="VesselCellDiscipline.Bag"/>).</summary>
+    public Dictionary<int, VesselCellDiscipline> CellDisciplines { get; set; } = [];
+    /// <summary>Sparse V4 per-cell initial ordered parcel sequences (for Fifo/Lifo cells).</summary>
+    public Dictionary<int, List<VesselParcel>> InitialParcels { get; set; } = [];
+    /// <summary>Sparse V4 negotiated proxy kind maps keyed by local proxy cell index.</summary>
+    public Dictionary<int, int[]> ProxyKindMaps { get; set; } = [];
     public List<(int A, int B)> Pins { get; set; } = [];
     public List<VesselPipe> Pipes { get; set; } = [];
     public List<VesselMark> Marks { get; set; } = [];
@@ -25,9 +34,14 @@ public sealed class VesselMachine
 
     public VesselMachine Clone() => new(Orient)
     {
+        KindCount = KindCount,
         Cap = [.. Cap],
         InitialN = [.. InitialN],
         Proxy = new Dictionary<int, VesselEndpoint>(Proxy),
+        InitialVec = InitialVec.ToDictionary(kv => kv.Key, kv => (int[])kv.Value.Clone()),
+        CellDisciplines = new Dictionary<int, VesselCellDiscipline>(CellDisciplines),
+        InitialParcels = InitialParcels.ToDictionary(kv => kv.Key, kv => new List<VesselParcel>(kv.Value)),
+        ProxyKindMaps = ProxyKindMaps.ToDictionary(kv => kv.Key, kv => (int[])kv.Value.Clone()),
         Pins = [.. Pins],
         Pipes = [.. Pipes.Select(p => p.Clone())],
         Marks = [.. Marks.Select(mk => mk.Clone())],
@@ -104,6 +118,9 @@ public sealed class VesselMachine
 
     public int Exits(int cellIdx, VesselMachineState st, bool pay)
     {
+        if (World is not null && World.UseGeneralExecutor)
+            return ExitsV4(cellIdx, st, pay);
+
         var k = 0;
         for (var pk = 0; pk < Pipes.Count; pk++)
         {
@@ -134,7 +151,7 @@ public sealed class VesselMachine
         return k;
     }
 
-    public int? Atom(string atom, VesselMachineState st)
+    public int? Atom(string atom, VesselMachineState st, int? kindFilter = null)
     {
         var kind = atom[0];
         var i = int.Parse(atom[1..]);
@@ -142,6 +159,8 @@ public sealed class VesselMachine
         {
             case 'n':
             {
+                if (kindFilter is int kf && World is not null)
+                    return World.CountKind(MachineIndex, i, kf);
                 var (known, cap) = CapOf(i);
                 return !known || cap is null ? null : Count(i);
             }
@@ -177,7 +196,7 @@ public sealed class VesselMachine
     }
 
     public int? Value(VesselMark mk, VesselMachineState st) =>
-        mk.MarkAtom is not null ? Atom(mk.MarkAtom, st) : mk.MarkInt;
+        mk.MarkAtom is not null ? Atom(mk.MarkAtom, st, mk.ThresholdKind) : mk.MarkInt;
 
     // ---- Landmarks & narrowing --------------------------------------------
 
@@ -261,7 +280,7 @@ public sealed class VesselMachine
             var s = PathSide(mk);
             return s is null ? null : (s.Value, 0, 0);
         }
-        var x = Atom(mk.Atom!, st);
+        var x = Atom(mk.Atom!, st, mk.AtomKind);
         var m = Value(mk, st);
         return x is null || m is null ? null : (x.Value, m.Value, mk.Resolution);
     }
@@ -499,21 +518,35 @@ public sealed class VesselMachine
         }
     }
 
-    public VesselMachineState FreshState() => new()
+    public VesselMachineState FreshState()
     {
-        N = [.. InitialN],
-        F = new int[Pipes.Count],
-        T = new int[Pipes.Count],
-        B = new int[Pipes.Count],
-        D = new int[Pipes.Count],
-        G = Enumerable.Repeat<int?>(0, Goals.Count).ToArray(),
-        R = new int[Goals.Count],
-        S = new int[Goals.Count],
-        GWord = Enumerable.Repeat(VesselWords.AllMask, Goals.Count).ToArray(),
-        L = Enumerable.Repeat(VesselWords.AllMask, Marks.Count).ToArray(),
-        K = Enumerable.Repeat(VesselWords.AllMask, Sockets.Count).ToArray(),
-        A = Enumerable.Repeat(1, Joins.Count).ToArray()
-    };
+        var st = new VesselMachineState
+        {
+            N = [.. InitialN],
+            F = new int[Pipes.Count],
+            T = new int[Pipes.Count],
+            B = new int[Pipes.Count],
+            D = new int[Pipes.Count],
+            G = Enumerable.Repeat<int?>(0, Goals.Count).ToArray(),
+            R = new int[Goals.Count],
+            S = new int[Goals.Count],
+            GWord = Enumerable.Repeat(VesselWords.AllMask, Goals.Count).ToArray(),
+            L = Enumerable.Repeat(VesselWords.AllMask, Marks.Count).ToArray(),
+            K = Enumerable.Repeat(VesselWords.AllMask, Sockets.Count).ToArray(),
+            A = Enumerable.Repeat(1, Joins.Count).ToArray()
+        };
+        if (World is { UseGeneralExecutor: true } || !IsPlainV3)
+        {
+            st.Vec = new int[Cap.Count][];
+            st.Parcels = new List<VesselParcel>[Cap.Count];
+            for (var ci = 0; ci < Cap.Count; ci++)
+            {
+                st.Vec[ci] = Proxy.ContainsKey(ci) || Cap[ci] is null ? new int[KindCount] : GetInitialVec(ci);
+                st.Parcels[ci] = GetDiscipline(ci) != VesselCellDiscipline.Bag ? GetInitialParcels(ci) : [];
+            }
+        }
+        return st;
+    }
 
     // ---- Checks & formatting ----------------------------------------------
 
@@ -528,7 +561,7 @@ public sealed class VesselMachine
             for (var j = i + 1; j < Marks.Count; j++)
             {
                 var c = Marks[j];
-                if (c.Kind != VesselMarkKind.Read || c.Resolution != 0 || a.Atom != c.Atom)
+                if (c.Kind != VesselMarkKind.Read || c.Resolution != 0 || a.Atom != c.Atom || a.AtomKind != c.AtomKind)
                     continue;
                 var xa = VesselWords.Single(st.L[i]);
                 var xc = VesselWords.Single(st.L[j]);
@@ -587,7 +620,7 @@ public sealed class VesselMachine
     }
 }
 
-public sealed class VesselWorld
+public sealed partial class VesselWorld
 {
     public List<VesselMachine> Machines { get; }
     public List<string> Refused { get; } = [];
@@ -601,16 +634,7 @@ public sealed class VesselWorld
     private int[] _orot = [];
     private int[] _irot = [];
 
-    public VesselWorld(List<VesselMachine> machines)
-    {
-        Machines = machines;
-        for (var mi = 0; mi < machines.Count; mi++)
-        {
-            machines[mi].World = this;
-            machines[mi].MachineIndex = mi;
-        }
-        Resolve();
-    }
+    public VesselWorld(List<VesselMachine> machines) : this(machines, forceGeneral: false) { }
 
     /// <summary>Re-resolves cells, proxies and takers after a structural edit to a
     /// machine of this live world, keeping every surviving cell's rotor positions.</summary>
@@ -618,10 +642,12 @@ public sealed class VesselWorld
     {
         var oldOut = new Dictionary<(int, int), int>();
         var oldIn = new Dictionary<(int, int), int>();
+        var oldKind = new Dictionary<(int, int), int>();
         for (var g = 0; g < Cells.Count && g < _orot.Length; g++)
         {
             oldOut[Cells[g]] = _orot[g];
             oldIn[Cells[g]] = _irot[g];
+            if (g < _krot.Length) oldKind[Cells[g]] = _krot[g];
         }
         for (var mi = 0; mi < Machines.Count; mi++)
         {
@@ -633,6 +659,7 @@ public sealed class VesselWorld
         {
             if (oldOut.TryGetValue(Cells[g], out var o)) _orot[g] = o;
             if (oldIn.TryGetValue(Cells[g], out var i)) _irot[g] = i;
+            if (oldKind.TryGetValue(Cells[g], out var kr) && g < _krot.Length) _krot[g] = kr;
         }
     }
 
@@ -738,6 +765,7 @@ public sealed class VesselWorld
 
         _orot = new int[Cells.Count];
         _irot = new int[Cells.Count];
+        ResolveV4Additions();
     }
 
     internal int Count(int g)
@@ -756,6 +784,8 @@ public sealed class VesselWorld
 
     public void Init()
     {
+        _tickCounter = 0;
+        LastTick = null;
         foreach (var m in Machines)
         {
             m.State = m.FreshState();
@@ -831,6 +861,12 @@ public sealed class VesselWorld
 
     public void Tick()
     {
+        if (UseGeneralExecutor)
+        {
+            TickGeneral();
+            return;
+        }
+
         // 1. Recruit spare pipes (never recruit a skipped pipe)
         for (var mi = 0; mi < Machines.Count; mi++)
         {
@@ -1080,7 +1116,7 @@ public sealed record VesselRunResult(List<List<string>> PortTraces, List<string>
 
 public static class VesselVerifier
 {
-    private sealed record TraceSnap(int[] N, int[] F, int[] L, int[] GWord);
+    private sealed record TraceSnap(int[] N, int[] F, int[] L, int[] GWord, int[][]? Vec, List<VesselParcel>[]? Parcels);
 
     private static List<List<TraceSnap>> Trace(List<VesselMachine> machines, int ticks, IReadOnlyList<VesselTimedEdit> timed)
     {
@@ -1089,7 +1125,13 @@ public static class VesselVerifier
         world.Init();
 
         List<TraceSnap> Snap() =>
-            copy.Select(m => new TraceSnap([.. m.State!.N], [.. m.State.F], [.. m.State.L], [.. m.State.GWord])).ToList();
+            copy.Select(m => new TraceSnap(
+                [.. m.State!.N],
+                [.. m.State.F],
+                [.. m.State.L],
+                [.. m.State.GWord],
+                m.State.Vec is null ? null : m.State.Vec.Select(v => (int[])v.Clone()).ToArray(),
+                m.State.Parcels is null ? null : m.State.Parcels.Select(l => new List<VesselParcel>(l)).ToArray())).ToList();
 
         var rows = new List<List<TraceSnap>> { Snap() };
         for (var t = 1; t <= ticks; t++)
@@ -1223,6 +1265,18 @@ public static class VesselVerifier
                 var a = ta[t][mi];
                 var b = tb[t][mi];
                 if (!a.N.SequenceEqual(b.N)) return false;
+                if (a.Vec is not null || b.Vec is not null)
+                {
+                    if (a.Vec is null || b.Vec is null || a.Vec.Length != b.Vec.Length) return false;
+                    for (var i = 0; i < a.Vec.Length; i++)
+                        if (!a.Vec[i].SequenceEqual(b.Vec[i])) return false;
+                }
+                if (a.Parcels is not null || b.Parcels is not null)
+                {
+                    if (a.Parcels is null || b.Parcels is null || a.Parcels.Length != b.Parcels.Length) return false;
+                    for (var i = 0; i < a.Parcels.Length; i++)
+                        if (!a.Parcels[i].SequenceEqual(b.Parcels[i])) return false;
+                }
                 if (a.F.Length != b.F.Length || a.F.Where((v, idx) => b.F[idx] != -v).Any()) return false;
                 for (var k = 0; k < a.L.Length; k++)
                 {
@@ -1270,6 +1324,10 @@ public static class VesselVerifier
                 rm.InitialN[perm[i]] = m.InitialN[i];
             }
             rm.Proxy = m.Proxy.ToDictionary(kv => perm[kv.Key], kv => kv.Value);
+            rm.InitialVec = m.InitialVec.ToDictionary(kv => perm[kv.Key], kv => (int[])kv.Value.Clone());
+            rm.CellDisciplines = m.CellDisciplines.ToDictionary(kv => perm[kv.Key], kv => kv.Value);
+            rm.InitialParcels = m.InitialParcels.ToDictionary(kv => perm[kv.Key], kv => new List<VesselParcel>(kv.Value));
+            rm.ProxyKindMaps = m.ProxyKindMaps.ToDictionary(kv => perm[kv.Key], kv => (int[])kv.Value.Clone());
             string? RenameAtom(string? atom) =>
                 atom is { Length: >= 2 } && "nmoqp".Contains(atom[0])
                     ? $"{atom[0]}{perm[int.Parse(atom[1..])]}"
@@ -1306,6 +1364,14 @@ public static class VesselVerifier
                 for (var i = 0; i < a.N.Length; i++)
                 {
                     if (b.N[perm[i]] != a.N[i]) return false;
+                    if (a.Vec is not null || b.Vec is not null)
+                    {
+                        if (a.Vec is null || b.Vec is null || !b.Vec[perm[i]].SequenceEqual(a.Vec[i])) return false;
+                    }
+                    if (a.Parcels is not null || b.Parcels is not null)
+                    {
+                        if (a.Parcels is null || b.Parcels is null || !b.Parcels[perm[i]].SequenceEqual(a.Parcels[i])) return false;
+                    }
                 }
                 if (!a.F.SequenceEqual(b.F) || !a.L.SequenceEqual(b.L) || !a.GWord.SequenceEqual(b.GWord))
                     return false;
@@ -1334,7 +1400,7 @@ public static class VesselVerifier
                     output.Add($"  refused: edit '{te.Edit}' names machine {te.MachineIndex}, which does not exist");
                     ok = false;
                 }
-                else if (!VesselEdits.TryApply(machines[te.MachineIndex], te.Edit, out var why))
+                else if (!VesselEdits.TryApply(machines[te.MachineIndex], te.Edit, out var why, out _, machines, te.MachineIndex))
                 {
                     output.Add($"  refused: M{te.MachineIndex} edit '{te.Edit}' @0: {why}");
                     ok = false;
@@ -1372,7 +1438,7 @@ public static class VesselVerifier
                         output.Add($"  refused: edit '{te.Edit}' @{t} names machine {te.MachineIndex}, which does not exist");
                         ok = false;
                     }
-                    else if (VesselEdits.TryApply(machines[te.MachineIndex], te.Edit, out var why))
+                    else if (VesselEdits.TryApply(machines[te.MachineIndex], te.Edit, out var why, out _, machines, te.MachineIndex))
                     {
                         rows[te.MachineIndex].Add($"(edit before t{t}: {te.Edit})");
                     }
