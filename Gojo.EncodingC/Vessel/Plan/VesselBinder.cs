@@ -299,6 +299,24 @@ public sealed partial class VesselStaticBindingSource : IVesselBindingSource
                         if (!wantsMore)
                             add(new VesselAnchor(VesselAnchorKind.PipeCondition, mi, null, idx, failTick, wantMask, [], [], caseIdx));
                     }
+                    else if (atomKind is 'x' or 'z' && idx >= 0 && idx < m.Recipes.Count)
+                    {
+                        var rec = m.Recipes[idx];
+                        if (!rec.Active)
+                            add(new VesselAnchor(VesselAnchorKind.RecipeBlocked, mi, null, null, failTick, null, [], [], caseIdx, Recipe: idx, RecipePressure: VesselRecipePressureKind.SpareInactive));
+                        if (pressure is not null)
+                        {
+                            var kinds = new HashSet<VesselRecipePressureKind>();
+                            foreach (var d in pressure.RecipeDetails)
+                            {
+                                if (d.Machine != mi || d.Recipe != idx || d.Kind == VesselRecipePressureKind.WorkCapped || !kinds.Add(d.Kind))
+                                    continue;
+                                add(new VesselAnchor(VesselAnchorKind.RecipeBlocked, mi, d.Cell, null, d.Tick, null, [], [], caseIdx, KindIndex: d.KindIndex, Recipe: idx, RecipePressure: d.Kind));
+                            }
+                        }
+                        foreach (var rg in rec.Gates)
+                            ResolveRefToAnchors(machines, mi, rg.Ref, rg.Mask, VesselWords.Bit(VesselWords.After), failTick, caseIdx, pressure, depth + 1, add);
+                    }
                 }
                 else if (mk.PathCell is int pc)
                 {
@@ -375,7 +393,7 @@ public sealed partial class VesselStaticBindingSource : IVesselBindingSource
         switch (anchor.Kind)
         {
             case VesselAnchorKind.PipeEnable:
-                EmitPipeEnable(postZeroMachines, anchor, regime, liveTicks, Emit);
+                EmitPipeEnable(postZeroMachines, anchor, currentCert, regime, liveTicks, Emit);
                 break;
 
             case VesselAnchorKind.PipeDisable:
@@ -472,6 +490,7 @@ public sealed partial class VesselStaticBindingSource : IVesselBindingSource
     private static void EmitPipeEnable(
         IReadOnlyList<VesselMachine> machines,
         VesselAnchor anchor,
+        VesselPathCertificate cert,
         VesselRegime regime,
         IReadOnlyList<int> liveTicks,
         Action<VesselSkeletonBinding?> emit)
@@ -493,6 +512,10 @@ public sealed partial class VesselStaticBindingSource : IVesselBindingSource
             {
                 emit(new VesselSkeletonBinding("S1:recruit@0", VesselEditClass.Actuate, [new VesselTimedEdit(anchor.Machine, 0, $"recruit {pk}")]));
             }
+        }
+        else if (regime == VesselRegime.Live && p.Gates.Count > 0)
+        {
+            EmitGateCellsLive(machines, anchor.Machine, p.Gates, FrameOf(cert, anchor), liveTicks, emit, "open-pipe-gate");
         }
         if (regime != VesselRegime.Live && p.Gates.Count > 0)
         {
@@ -661,7 +684,8 @@ public sealed partial class VesselStaticBindingSource : IVesselBindingSource
             for (var k = 0; k < m.Pipes.Count; k++)
             {
                 var p = m.Pipes[k];
-                var (dstM, dstC) = ResolveCellOwner(machines, mi, p.B);
+                var (_, dstEnd) = Ends(p);
+                var (dstM, dstC) = ResolveCellOwner(machines, mi, dstEnd);
                 if (dstM != anchor.Machine || dstC != targetCell)
                     continue;
                 if (!p.Active)
@@ -675,6 +699,10 @@ public sealed partial class VesselStaticBindingSource : IVesselBindingSource
                     {
                         emit(new VesselSkeletonBinding("S1:recruit-in@0", VesselEditClass.Actuate, [new VesselTimedEdit(mi, 0, $"recruit {k}")]));
                     }
+                }
+                else if (regime == VesselRegime.Live && p.Gates.Count > 0)
+                {
+                    EmitGateCellsLive(machines, mi, p.Gates, FrameOf(cert, anchor), liveTicks, emit, "open-inflow-gate");
                 }
                 else if (regime != VesselRegime.Live && p.Gates.Count > 0)
                 {
@@ -776,7 +804,8 @@ public sealed partial class VesselStaticBindingSource : IVesselBindingSource
             for (var k = 0; k < m.Pipes.Count; k++)
             {
                 var p = m.Pipes[k];
-                var (srcM, srcC) = ResolveCellOwner(machines, mi, p.A);
+                var (srcEnd, _) = Ends(p);
+                var (srcM, srcC) = ResolveCellOwner(machines, mi, srcEnd);
                 if (srcM != anchor.Machine || srcC != srcCell)
                     continue;
                 if (!p.Active)
@@ -790,6 +819,10 @@ public sealed partial class VesselStaticBindingSource : IVesselBindingSource
                     {
                         emit(new VesselSkeletonBinding("S1:recruit-out@0", VesselEditClass.Actuate, [new VesselTimedEdit(mi, 0, $"recruit {k}")]));
                     }
+                }
+                else if (regime == VesselRegime.Live && p.Gates.Count > 0)
+                {
+                    EmitGateCellsLive(machines, mi, p.Gates, FrameOf(cert, anchor), liveTicks, emit, "open-outflow-gate");
                 }
                 else if (regime != VesselRegime.Live && p.Gates.Count > 0)
                 {
@@ -1645,8 +1678,10 @@ public sealed partial class VesselStaticBindingSource
                 case VesselViewOccluded vo:
                     add(new VesselAnchor(VesselAnchorKind.ViewOccluded, vo.Machine, null, null, td.FirstFailTick, null, [], [], td.CaseIndex, ClauseIndex: td.ClauseIndex, Socket: vo.Socket));
                     break;
-                case VesselSocketWordIn sw when IsScreenable(machines, sw.Machine, sw.Socket):
-                    add(new VesselAnchor(VesselAnchorKind.ViewOccluded, sw.Machine, null, null, td.FirstFailTick, null, [], [], td.CaseIndex, ClauseIndex: td.ClauseIndex, Socket: sw.Socket));
+                case VesselSocketWordIn sw:
+                    if (IsScreenable(machines, sw.Machine, sw.Socket))
+                        add(new VesselAnchor(VesselAnchorKind.ViewOccluded, sw.Machine, null, null, td.FirstFailTick, null, [], [], td.CaseIndex, ClauseIndex: td.ClauseIndex, Socket: sw.Socket));
+                    ResolveRefToAnchors(machines, sw.Machine, new VesselRef(VesselRefKind.Socket, sw.Socket), sw.WantMask, td.GapDirection, td.FirstFailTick, td.CaseIndex, pressure, 0, add);
                     break;
                 case VesselSocketUnread su when IsScreenable(machines, su.Machine, su.Socket):
                     add(new VesselAnchor(VesselAnchorKind.ViewOccluded, su.Machine, null, null, td.FirstFailTick, null, [], [], td.CaseIndex, ClauseIndex: td.ClauseIndex, Socket: su.Socket));
@@ -1794,13 +1829,54 @@ public sealed partial class VesselStaticBindingSource
                 yield return (h.Machine, h.Cell);
             yield break;
         }
-        if (mk.Kind == VesselMarkKind.Read && mk.Atom is { Length: >= 2 } atom && atom[0] is 'n' or 'm')
+        if (mk.Kind == VesselMarkKind.Read && mk.Atom is { Length: >= 2 } atom)
         {
-            var digits = atom[1..];
-            var hash = digits.IndexOf('#');
-            if (hash >= 0) digits = digits[..hash];
-            if (int.TryParse(digits, out var c))
-                yield return ResolveCellOwner(machines, mi, c);
+            if (atom[0] is 'n' or 'm')
+            {
+                var digits = atom[1..];
+                var hash = digits.IndexOf('#');
+                if (hash >= 0) digits = digits[..hash];
+                if (int.TryParse(digits, out var c))
+                    yield return ResolveCellOwner(machines, mi, c);
+            }
+            else if (atom[0] is 'x' or 'z' && int.TryParse(atom[1..], out var rIdx) && rIdx >= 0 && rIdx < m.Recipes.Count)
+            {
+                var rec = m.Recipes[rIdx];
+                foreach (var term in rec.Inputs)
+                    yield return ResolveCellOwner(machines, mi, term.Cell);
+                foreach (var term in rec.Outputs)
+                    yield return ResolveCellOwner(machines, mi, term.Cell);
+                foreach (var rg in rec.Gates)
+                    foreach (var c in GaugeCells(machines, mi, rg.Ref, frame, visited, depth + 1))
+                        yield return c;
+            }
+        }
+    }
+
+    private static void EmitGateCellsLive(
+        IReadOnlyList<VesselMachine> machines,
+        int mi,
+        IReadOnlyList<VesselGate> gates,
+        VesselTickSnapshot? frame,
+        IReadOnlyList<int> liveTicks,
+        Action<VesselSkeletonBinding?> emit,
+        string lens)
+    {
+        var m = machines[mi];
+        foreach (var g in gates)
+        {
+            foreach (var gc in GaugeCells(machines, mi, g.Ref, frame))
+                ActuateTouching(machines, gc, gc, recruit: true, cut: true, liveTicks, emit, lens);
+            if (g.Ref.Kind == VesselRefKind.Landmark && g.Ref.Index >= 0 && g.Ref.Index < m.Marks.Count)
+            {
+                var mk = m.Marks[g.Ref.Index];
+                if (mk.Kind == VesselMarkKind.Read && mk.Atom is { Length: >= 2 } atom && atom[0] is 'x' or 'z'
+                    && int.TryParse(atom[1..], out var rIdx) && rIdx >= 0 && rIdx < m.Recipes.Count && !m.Recipes[rIdx].Active)
+                {
+                    foreach (var t in liveTicks)
+                        emit(new VesselSkeletonBinding($"{lens}-recipe", VesselEditClass.Actuate, [new VesselTimedEdit(mi, t, $"recruit R{rIdx}")]));
+                }
+            }
         }
     }
 

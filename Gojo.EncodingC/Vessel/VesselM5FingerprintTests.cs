@@ -286,8 +286,12 @@ public sealed class VesselM5FingerprintTests(ITestOutputHelper output)
     /// <summary>Integer Jaccard (percent) over the union of flag bits and motif bits; English-free and index-free.</summary>
     public static int Similarity(VesselSkeletonSignature a, VesselSkeletonSignature b)
     {
-        var shared = BitOperations.PopCount((uint)(a.Flags & b.Flags)) + (int)UInt128.PopCount(a.Motifs & b.Motifs);
-        var union = BitOperations.PopCount((uint)(a.Flags | b.Flags)) + (int)UInt128.PopCount(a.Motifs | b.Motifs);
+        var shared = BitOperations.PopCount((uint)(a.Flags & b.Flags))
+            + (int)UInt128.PopCount(a.Motifs & b.Motifs)
+            + BitOperations.PopCount(a.RevealedMotifs & b.RevealedMotifs);
+        var union = BitOperations.PopCount((uint)(a.Flags | b.Flags))
+            + (int)UInt128.PopCount(a.Motifs | b.Motifs)
+            + BitOperations.PopCount(a.RevealedMotifs | b.RevealedMotifs);
         return union == 0 ? 100 : shared * 100 / union;
     }
 

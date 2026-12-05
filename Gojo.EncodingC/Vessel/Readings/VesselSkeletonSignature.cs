@@ -39,7 +39,19 @@ public enum VesselSkeletonFlags : uint
     /// <summary>V5: a socket whose view is gated by the observer's own words (it can be screened).</summary>
     ViewGate = 1u << 14,
     /// <summary>V5: an atomic local recipe (a conversion, not a transfer).</summary>
-    LocalRecipe = 1u << 15
+    LocalRecipe = 1u << 15,
+    /// <summary>V5: a local recipe whose total output stoichiometry exceeds its total input stoichiometry (expansion).</summary>
+    RecipeExpanding = 1u << 16,
+    /// <summary>V5: a local recipe whose total output stoichiometry is strictly less than its total input stoichiometry (synthesis/contraction).</summary>
+    RecipeContracting = 1u << 17,
+    /// <summary>V5: a local recipe whose total output stoichiometry equals its total input stoichiometry (neutral swap/conversion).</summary>
+    RecipeNeutral = 1u << 18,
+    /// <summary>V5: a local recipe consuming two or more input terms.</summary>
+    RecipeMultiInput = 1u << 19,
+    /// <summary>V5: a local recipe spanning more than one distinct cell across its inputs and outputs.</summary>
+    RecipeCrossCell = 1u << 20,
+    /// <summary>V5: a recruitable spare local recipe (<c>R~</c>).</summary>
+    RecruitableRecipe = 1u << 21
 }
 
 /// <summary>Index-free observable event kinds used for ordered motifs (11 kinds, so ordered pairs fit one 128-bit mask).</summary>
@@ -65,17 +77,36 @@ public enum VesselSkeletonEvent : byte
 /// and is dropped from the motif, which keeps motifs relabel-invariant).</summary>
 public readonly record struct VesselSkeletonOnset(int Tick, VesselSkeletonEvent Kind, int LocusA, int LocusB);
 
-/// <summary>Deterministic, English-free, relabel-invariant structural signature: static skeleton flags plus the set of
-/// ordered bounded-gap motifs <c>(A ≺ B within lag)</c> as a 128-bit mask (bit <c>EventCount*A + B</c>).</summary>
-public readonly record struct VesselSkeletonSignature(VesselSkeletonFlags Flags, UInt128 Motifs, int Lag, bool Observed)
+/// <summary>Deterministic, English-free, relabel-invariant structural signature: static skeleton flags, ordered
+/// bounded-gap motifs <c>(A ≺ B within lag)</c> as a 128-bit mask (bit <c>EventCount*A + B</c>), and view-reveal
+/// motifs <c>RevealedMotifs</c> (bits 0..10: <c>e ≺ Revealed</c>, bits 11..21: <c>Revealed ≺ e</c>, bit 22: any
+/// <c>Revealed</c> onset observed, bit 23: <c>Revealed ≺ Revealed</c>).</summary>
+public readonly record struct VesselSkeletonSignature(
+    VesselSkeletonFlags Flags,
+    UInt128 Motifs,
+    int Lag,
+    bool Observed,
+    uint RevealedMotifs = 0)
 {
     public const int EventCount = 11;
+    public const uint RevealedObservedBit = 1u << 22;
+    public const uint RevealedPairBit = 1u << 23;
 
     public static int Bit(VesselSkeletonEvent a, VesselSkeletonEvent b) => (int)a * EventCount + (int)b;
 
     public static UInt128 Motif(VesselSkeletonEvent a, VesselSkeletonEvent b) => UInt128.One << Bit(a, b);
 
+    public static uint BeforeRevealedBit(VesselSkeletonEvent a) => 1u << (int)a;
+
+    public static uint AfterRevealedBit(VesselSkeletonEvent b) => 1u << (EventCount + (int)b);
+
     public bool HasMotif(VesselSkeletonEvent a, VesselSkeletonEvent b) => (Motifs & Motif(a, b)) != 0;
+
+    public bool HasRevealed => (RevealedMotifs & RevealedObservedBit) != 0;
+
+    public bool HasBeforeRevealed(VesselSkeletonEvent a) => (RevealedMotifs & BeforeRevealedBit(a)) != 0;
+
+    public bool HasAfterRevealed(VesselSkeletonEvent b) => (RevealedMotifs & AfterRevealedBit(b)) != 0;
 
     /// <summary>True iff this machine signature carries every flag and motif a reading projection requires.</summary>
     public bool Satisfies(VesselReadingProjection projection) =>
@@ -111,7 +142,14 @@ public static class VesselSkeleton
         if (!obs.Executed)
             return new VesselSkeletonSignature(flags, 0, lag, Observed: false);
         var compByTick = ComponentsByTick(obs.Trace!.Snapshots);
-        return new VesselSkeletonSignature(flags, MotifsOfByTick(Onsets(obs), lag, compByTick), lag, Observed: true);
+        var onsets = Onsets(obs);
+        var revealed = RevealedOnsets(obs);
+        return new VesselSkeletonSignature(
+            flags,
+            MotifsOfByTick(onsets, lag, compByTick),
+            lag,
+            Observed: true,
+            RevealedMotifs: RevealedMotifsOfByTick(onsets, revealed, lag, compByTick));
     }
 
     private static int[][] ComponentsByTick(IReadOnlyList<VesselTickSnapshot> snapshots)
@@ -234,7 +272,55 @@ public static class VesselSkeleton
         if (m.Sockets.Any(s => s.Formal) || m.Proxy.Values.Any(e => e.Formal)) f |= VesselSkeletonFlags.OpenSlot;
         if (m.Holds.Count > 0) f |= VesselSkeletonFlags.RideAlongCarrier;
         if (m.SocketGates.Count > 0) f |= VesselSkeletonFlags.ViewGate;
-        if (m.Recipes.Count > 0) f |= VesselSkeletonFlags.LocalRecipe;
+        if (m.Recipes.Count > 0)
+        {
+            f |= VesselSkeletonFlags.LocalRecipe;
+            var recipeConsumed = new HashSet<int>();
+            foreach (var r in m.Recipes)
+            {
+                if (r.Spare)
+                    f |= VesselSkeletonFlags.RecruitableRecipe;
+                var inSum = 0;
+                var outSum = 0;
+                var cells = new HashSet<int>();
+                foreach (var inp in r.Inputs)
+                {
+                    inSum += inp.Count;
+                    cells.Add(inp.Cell);
+                    recipeConsumed.Add(inp.Cell);
+                }
+                foreach (var outp in r.Outputs)
+                {
+                    outSum += outp.Count;
+                    cells.Add(outp.Cell);
+                }
+                if (r.Inputs.Count >= 2)
+                    f |= VesselSkeletonFlags.RecipeMultiInput;
+                if (cells.Count >= 2)
+                    f |= VesselSkeletonFlags.RecipeCrossCell;
+                if (outSum > inSum)
+                    f |= VesselSkeletonFlags.RecipeExpanding;
+                else if (outSum < inSum)
+                    f |= VesselSkeletonFlags.RecipeContracting;
+                else
+                    f |= VesselSkeletonFlags.RecipeNeutral;
+            }
+            foreach (var r in m.Recipes)
+            {
+                var ioCells = new HashSet<int>();
+                foreach (var inp in r.Inputs) ioCells.Add(inp.Cell);
+                foreach (var outp in r.Outputs) ioCells.Add(outp.Cell);
+                foreach (var g in r.Gates)
+                {
+                    if (g.Ref.Kind != VesselRefKind.Landmark || g.Ref.Index < 0 || g.Ref.Index >= m.Marks.Count)
+                        continue;
+                    if (AtomCell(m.Marks[g.Ref.Index].Atom) is not int gc)
+                        continue;
+                    if (!ioCells.Contains(gc) && IsOwnedFinite(m, gc) && !hasOut.Contains(gc) && !recipeConsumed.Contains(gc))
+                        f |= VesselSkeletonFlags.CatalystGate;
+                }
+            }
+        }
 
         foreach (var p in live)
         {
@@ -346,6 +432,77 @@ public static class VesselSkeleton
             prev = now;
         }
         return onsets;
+    }
+
+    /// <summary>Stutter-collapsed view-reopen onsets: <c>(tick, observerMachine, socket)</c> whenever a socket that was
+    /// occluded at <c>t - 1</c> is no longer occluded at <c>t</c>.</summary>
+    public static IReadOnlyList<(int Tick, int Machine, int Socket)> RevealedOnsets(VesselCaseObservation obs)
+    {
+        var result = new List<(int Tick, int Machine, int Socket)>();
+        if (!obs.Executed)
+            return result;
+        var byTick = new Dictionary<int, HashSet<(int Machine, int Socket)>>();
+        foreach (var v in obs.ViewDetails)
+        {
+            if (!byTick.TryGetValue(v.Tick, out var set))
+                byTick[v.Tick] = set = [];
+            set.Add((v.ObserverMachine, v.Socket));
+        }
+        var prev = byTick.GetValueOrDefault(0) ?? [];
+        var lastSnap = obs.Trace!.Snapshots.Count - 1;
+        var maxTick = obs.Horizon < lastSnap ? obs.Horizon : lastSnap;
+        for (var t = 1; t <= maxTick; t++)
+        {
+            var now = byTick.GetValueOrDefault(t) ?? [];
+            foreach (var old in prev.OrderBy(k => k.Machine).ThenBy(k => k.Socket))
+            {
+                if (!now.Contains(old))
+                    result.Add((t, old.Machine, old.Socket));
+            }
+            prev = now;
+        }
+        return result;
+    }
+
+    private static uint RevealedMotifsOfByTick(
+        IReadOnlyList<VesselSkeletonOnset> onsets,
+        IReadOnlyList<(int Tick, int Machine, int Socket)> revealed,
+        int lag,
+        int[][] compByTick)
+    {
+        if (revealed.Count == 0)
+            return 0;
+        bool SameComp(int tick, int ma, int mb)
+        {
+            if (ma == mb) return true;
+            if (tick < 0 || tick >= compByTick.Length) return false;
+            var c = compByTick[tick];
+            return ma >= 0 && ma < c.Length && mb >= 0 && mb < c.Length && c[ma] == c[mb];
+        }
+        var mask = VesselSkeletonSignature.RevealedObservedBit;
+        foreach (var r in revealed)
+        {
+            foreach (var o in onsets)
+            {
+                var dt = r.Tick - o.Tick;
+                if (dt > 0 && dt <= lag && SameComp(o.Tick, o.LocusA, r.Machine) && SameComp(r.Tick, o.LocusA, r.Machine))
+                    mask |= VesselSkeletonSignature.BeforeRevealedBit(o.Kind);
+                else if (dt < 0 && -dt <= lag && SameComp(r.Tick, r.Machine, o.LocusA) && SameComp(o.Tick, r.Machine, o.LocusA))
+                    mask |= VesselSkeletonSignature.AfterRevealedBit(o.Kind);
+            }
+        }
+        for (var i = 0; i < revealed.Count; i++)
+        {
+            for (var j = i + 1; j < revealed.Count; j++)
+            {
+                var gap = revealed[j].Tick - revealed[i].Tick;
+                if (gap > 0 && gap <= lag
+                    && SameComp(revealed[i].Tick, revealed[i].Machine, revealed[j].Machine)
+                    && SameComp(revealed[j].Tick, revealed[i].Machine, revealed[j].Machine))
+                    mask |= VesselSkeletonSignature.RevealedPairBit;
+            }
+        }
+        return mask;
     }
 
     private static bool IsCarrier(VesselTickSnapshot snap, int parcelId)

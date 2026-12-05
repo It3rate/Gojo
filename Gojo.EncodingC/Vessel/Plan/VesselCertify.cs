@@ -1619,7 +1619,11 @@ public enum VesselEventStepKind
     /// <summary>A socket view closed (<c>A</c> = socket, <c>B</c> = gate index).</summary>
     Occluded,
     /// <summary>A carrier waited at a containment guard (<c>A</c> = parcel, <c>B</c> = <see cref="VesselIdPressureKind"/>).</summary>
-    CarrierHeld
+    CarrierHeld,
+    /// <summary>A non-parcel bulk transfer crossed a pipe (<c>A</c> = pipe, <c>B</c> = amount).</summary>
+    Transferred,
+    /// <summary>A previously occluded socket view re-opened (<c>A</c> = socket, <c>B</c> = 0).</summary>
+    ViewRestored
 }
 
 /// <summary>One witnessed step: kind, tick, machine and two integer loci whose meaning the kind fixes.</summary>
@@ -1641,24 +1645,47 @@ public sealed record VesselEventPath(VesselGoalVerdict Verdict, IReadOnlyList<Ve
                 foreach (var topo in snap.Topology)
                     foreach (var id in topo.Holds.Values)
                         carriers.Add(id);
+            var trackedTransfers = new HashSet<(int Tick, int Machine, int Pipe)>();
             foreach (var u in tr.UnitTransfers)
+            {
                 if (u.SrcParcelId > 0)
+                {
+                    trackedTransfers.Add((u.Tick, u.PipeMachine, u.Pipe));
                     steps.Add(new VesselEventStep(u.Tick, carriers.Contains(u.SrcParcelId) ? VesselEventStepKind.Carried : VesselEventStepKind.Moved,
                         u.DstOwnerMachine, u.SrcParcelId, u.DstOwnerCell));
+                }
+            }
+            foreach (var x in tr.Transfers)
+            {
+                if (x.Amount > 0 && !trackedTransfers.Contains((x.Tick, x.PipeMachine, x.Pipe)))
+                    steps.Add(new VesselEventStep(x.Tick, VesselEventStepKind.Transferred, x.PipeMachine, x.Pipe, x.Amount));
+            }
             foreach (var f in tr.RecipeFirings)
                 steps.Add(new VesselEventStep(f.Tick, VesselEventStepKind.Transformed, f.Machine, f.Recipe, f.Batches));
             foreach (var d in tr.RecipeDetails)
                 if (d.Kind is not (VesselRecipePressureKind.SpareInactive or VesselRecipePressureKind.GateClosed))
                     steps.Add(new VesselEventStep(d.Tick, VesselEventStepKind.RecipeHeld, d.Machine, d.Recipe, (int)d.Kind));
-            var prevOccluded = new HashSet<(int, int)>();
-            foreach (var g in tr.ViewDetails.GroupBy(v => v.Tick).OrderBy(g => g.Key))
+            var viewByTick = tr.ViewDetails.GroupBy(v => v.Tick).ToDictionary(g => g.Key, g => g.ToList());
+            var lastSnapTick = tr.Snapshots.Count - 1;
+            var lastDetailTick = tr.ViewDetails.Count > 0 ? tr.ViewDetails.Max(v => v.Tick) : -1;
+            var maxViewTick = lastSnapTick > lastDetailTick ? lastSnapTick : lastDetailTick;
+            var prevOccluded = new HashSet<(int Machine, int Socket)>();
+            for (var t = 0; t <= maxViewTick; t++)
             {
-                var now = new HashSet<(int, int)>();
-                foreach (var v in g)
+                var now = new HashSet<(int Machine, int Socket)>();
+                if (viewByTick.TryGetValue(t, out var vdList))
                 {
-                    now.Add((v.ObserverMachine, v.Socket));
-                    if (!prevOccluded.Contains((v.ObserverMachine, v.Socket)))
-                        steps.Add(new VesselEventStep(v.Tick, VesselEventStepKind.Occluded, v.ObserverMachine, v.Socket, v.GateIndex));
+                    foreach (var v in vdList)
+                    {
+                        var key = (v.ObserverMachine, v.Socket);
+                        if (now.Add(key) && !prevOccluded.Contains(key))
+                            steps.Add(new VesselEventStep(t, VesselEventStepKind.Occluded, v.ObserverMachine, v.Socket, v.GateIndex));
+                    }
+                }
+                foreach (var old in prevOccluded)
+                {
+                    if (!now.Contains(old))
+                        steps.Add(new VesselEventStep(t, VesselEventStepKind.ViewRestored, old.Machine, old.Socket, 0));
                 }
                 prevOccluded = now;
             }

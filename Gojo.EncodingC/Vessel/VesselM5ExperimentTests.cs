@@ -791,12 +791,16 @@ public sealed class VesselM5ExperimentTests
     {
         var sigs = ExtractLibrary();
 
-        // Empirical finding 1 (coarse collision): PaintMixer (1+1->1), DoughMixer (1+1->1), and AtomicTrade (3->1)
-        // share the EXACT same VesselSkeletonSignature (Flags = LocalRecipe, Motifs = 0).
-        // Cross-domain analogy works, while stoichiometry & input-arity differences collapse at the coarse tier.
+        // Empirical finding 1 (recipe shape upgrade): PaintMixer (1+1->1) and DoughMixer (1+1->1) still match
+        // identically (cross-domain analogy), while unary AtomicTrade (3->1) is now cleanly separated via RecipeMultiInput!
         Assert.Equal(sigs["PaintMixer"], sigs["DoughMixer"]);
-        Assert.Equal(sigs["PaintMixer"], sigs["AtomicTrade"]);
-        Assert.Equal(VesselSkeletonFlags.LocalRecipe, sigs["PaintMixer"].Flags);
+        Assert.NotEqual(sigs["PaintMixer"], sigs["AtomicTrade"]);
+        Assert.Equal(
+            VesselSkeletonFlags.LocalRecipe | VesselSkeletonFlags.RecipeContracting | VesselSkeletonFlags.RecipeMultiInput,
+            sigs["PaintMixer"].Flags);
+        Assert.Equal(
+            VesselSkeletonFlags.LocalRecipe | VesselSkeletonFlags.RecipeContracting,
+            sigs["AtomicTrade"].Flags);
 
         // Empirical finding 2 (projection gap): VesselSkeleton.Project(VesselInRegion) currently returns Empty
         // (because InRegion can also hold statically without RideAlongCarrier), so VesselThen(InRegion, RecipeFired)
@@ -911,7 +915,8 @@ public sealed class VesselM5ExperimentTests
         var sig = VesselSkeleton.Extract(prog.Machines, prog.Ticks, intervention: VesselIntervention.Of(cert.Path.Steps.ToArray()));
         Assert.Equal(
             VesselSkeletonFlags.BoundaryEnclosure | VesselSkeletonFlags.OneWayLatch | VesselSkeletonFlags.OrderedIndividuals
-            | VesselSkeletonFlags.RecruitableSpare | VesselSkeletonFlags.RideAlongCarrier | VesselSkeletonFlags.LocalRecipe,
+            | VesselSkeletonFlags.RecruitableSpare | VesselSkeletonFlags.RideAlongCarrier | VesselSkeletonFlags.LocalRecipe
+            | VesselSkeletonFlags.RecipeNeutral,
             sig.Flags);
         Assert.True(sig.HasMotif(VesselSkeletonEvent.Carried, VesselSkeletonEvent.Transformed));
     }
@@ -952,7 +957,7 @@ public sealed class VesselM5ExperimentTests
         Assert.Equal(
             VesselSkeletonFlags.OneWayLatch | VesselSkeletonFlags.MultiKindFilter | VesselSkeletonFlags.ThresholdGauge
             | VesselSkeletonFlags.RecruitableSpare | VesselSkeletonFlags.SignalSocket | VesselSkeletonFlags.ViewGate
-            | VesselSkeletonFlags.LocalRecipe,
+            | VesselSkeletonFlags.LocalRecipe | VesselSkeletonFlags.RecipeContracting | VesselSkeletonFlags.RecipeMultiInput,
             sigChem.Flags);
         Assert.True(sigChem.HasMotif(VesselSkeletonEvent.Entry, VesselSkeletonEvent.Transformed));
         Assert.True(sigChem.HasMotif(VesselSkeletonEvent.Entry, VesselSkeletonEvent.Occluded));
@@ -1000,10 +1005,13 @@ public sealed class VesselM5ExperimentTests
         // Skeleton signature on the scheduled run carries exact static flags (ALL THREE V5 flags) + Carried < Transformed!
         var sig = VesselSkeleton.Extract(prog.Machines, prog.Ticks, intervention: VesselIntervention.Of(schedule));
         Assert.Equal(
-            VesselSkeletonFlags.OneWayLatch | VesselSkeletonFlags.OrderedIndividuals | VesselSkeletonFlags.ThresholdGauge
-            | VesselSkeletonFlags.RecruitableSpare | VesselSkeletonFlags.SignalSocket | VesselSkeletonFlags.RideAlongCarrier
-            | VesselSkeletonFlags.ViewGate | VesselSkeletonFlags.LocalRecipe,
+            VesselSkeletonFlags.OneWayLatch | VesselSkeletonFlags.CatalystGate | VesselSkeletonFlags.OrderedIndividuals
+            | VesselSkeletonFlags.ThresholdGauge | VesselSkeletonFlags.RecruitableSpare | VesselSkeletonFlags.SignalSocket
+            | VesselSkeletonFlags.RideAlongCarrier | VesselSkeletonFlags.ViewGate | VesselSkeletonFlags.LocalRecipe
+            | VesselSkeletonFlags.RecipeNeutral,
             sig.Flags);
+        Assert.True(sig.HasRevealed);
+        Assert.True(sig.HasBeforeRevealed(VesselSkeletonEvent.Transformed));
         Assert.True(sig.HasMotif(VesselSkeletonEvent.Carried, VesselSkeletonEvent.Transformed));
         Assert.True(sig.HasMotif(VesselSkeletonEvent.Transformed, VesselSkeletonEvent.Entry));
     }
@@ -1039,8 +1047,105 @@ public sealed class VesselM5ExperimentTests
         var sig = VesselSkeleton.Extract(prog.Machines, prog.Ticks);
         Assert.Equal(
             VesselSkeletonFlags.OneWayLatch | VesselSkeletonFlags.OrderedIndividuals
-            | VesselSkeletonFlags.RecruitableSpare | VesselSkeletonFlags.RideAlongCarrier | VesselSkeletonFlags.LocalRecipe,
+            | VesselSkeletonFlags.RecruitableSpare | VesselSkeletonFlags.RideAlongCarrier | VesselSkeletonFlags.LocalRecipe
+            | VesselSkeletonFlags.RecipeNeutral,
             sig.Flags);
         Assert.Equal(UInt128.Zero, sig.Motifs);
+    }
+
+    // ============================================================================================
+    // DELIVERABLE 4: Verification of the Four M5 Above-Core Tightening Upgrades
+    // ============================================================================================
+
+    [Fact]
+    public void Upgrade1_BurstOnlyGoal_BackChainsThroughZ0RecipeCounterToColdPipe()
+    {
+        // Ask ONLY for "water leaked onto the floor" (c1#0 >= 1), never mentioning ice or freezing!
+        var prog = P(FrozenBurstingPipe);
+        var target = new VesselGoalTarget(
+            Stocks: [new VesselStockTarget(0, 1, Kind: 0, Min: 1)]);
+
+        var res = VesselStateDiffExplorer.Solve(prog.Machines, prog.Ticks, target, VesselRegime.Live);
+
+        Assert.True(res.CallerUntouched);
+        Assert.Equal(VesselPlanOutcome.Certified, res.Outcome);
+        var cert = res.Certificates[0];
+        AssertOnlyNonFiatActuations(cert);
+        Assert.Equal(1, cert.Path.EditCount);
+        Assert.Equal("recruit 0", cert.Path.Steps[0].Edit);
+        // Upgrade 2 check: bulk transfer (cold arriving via pipe 0) is now present in the event path!
+        Assert.True(res.PlausiblePaths[0].HasSequence(
+            VesselEventStepKind.Action,
+            VesselEventStepKind.Transferred,
+            VesselEventStepKind.RecipeHeld,
+            VesselEventStepKind.Transformed));
+    }
+
+    [Fact]
+    public void Upgrade2And4_DarkroomAndCurtain_EmitViewRestoredAndRevealedMotifs_WithRelabelInvariance()
+    {
+        var prog = P(BlindAgy3);
+        var schedule = new VesselTimedEdit[] { new(0, 1, "recruit 0"), new(0, 3, "recruit 1") };
+        var goal = new VesselPhysicalGoal(prog.Ticks, [new VesselGoalCase([], [], [new VesselReadingClause(new VesselAllOf([]))])]);
+        var cert = VesselCertify.Path(prog.Machines, new VesselPath(schedule, 2), goal);
+        var ep = VesselEventPath.FromCertificate(cert);
+
+        // Full causal story now includes Carried -> Transformed -> Transferred (door) -> ViewRestored!
+        Assert.True(ep.HasSequence(
+            VesselEventStepKind.Occluded,
+            VesselEventStepKind.Action,
+            VesselEventStepKind.Carried,
+            VesselEventStepKind.Transformed,
+            VesselEventStepKind.Action,
+            VesselEventStepKind.Transferred,
+            VesselEventStepKind.ViewRestored));
+
+        // Relabel invariance of RevealedMotifs + new recipe shape flags
+        var sig = VesselSkeleton.Extract(prog.Machines, prog.Ticks, intervention: VesselIntervention.Of(schedule));
+        Assert.True(sig.HasRevealed);
+        Assert.True(sig.HasBeforeRevealed(VesselSkeletonEvent.Transformed));
+        Assert.True(sig.HasBeforeRevealed(VesselSkeletonEvent.Carried));
+        var m0Rev = VesselBodyKey.RenumberCells(prog.Machines[0], [4, 3, 2, 1, 0]);
+        var sigRev = VesselSkeleton.Extract([m0Rev, prog.Machines[1]], prog.Ticks, intervention: VesselIntervention.Of(schedule));
+        Assert.Equal(sig, sigRev);
+    }
+
+    [Fact]
+    public void Upgrade3_DualCauseScreenedSocket_CurtainClosedAndLampOff_SolvesBothInLive()
+    {
+        // M0: lamp starts OFF (c0=0), switch P~ 1-0 1 turns lamp ON; exports L0.
+        // M1: curtain starts CLOSED (c0=1), cord P~ 0-1 1 opens curtain; K0 reads M0.L0 gated on ?L0:0.
+        const string DualCauseCurtainLamp = """
+            V 5
+            T 5
+            M
+            C 1 0
+            C 1 1
+            P~ 1-0 1
+            L n0 0
+            O L0
+            M
+            C 1 1
+            C 1 0
+            P~ 0-1 1
+            L n0 0
+            K 0.0 ?L0:0
+            """;
+        var prog = P(DualCauseCurtainLamp);
+        var target = new VesselGoalTarget(
+            Visibilities: [new VesselVisibilityTarget(1, 0, WantOccluded: false, WantWordMask: Plus)]);
+
+        var res = VesselStateDiffExplorer.Solve(
+            prog.Machines, prog.Ticks, target, VesselRegime.Live,
+            new VesselPlanBudget(MaxSteps: 3, MaxEditCost: 4, MaxResults: 8));
+
+        Assert.True(res.CallerUntouched);
+        Assert.Equal(VesselPlanOutcome.Certified, res.Outcome);
+        var cert = res.Certificates[0];
+        AssertOnlyNonFiatActuations(cert);
+        Assert.Equal(2, cert.Path.EditCount);
+        Assert.Contains(cert.Path.Steps, s => s.MachineIndex == 0 && s.Edit == "recruit 0");
+        Assert.Contains(cert.Path.Steps, s => s.MachineIndex == 1 && s.Edit == "recruit 0");
+        Assert.Contains(res.PlausiblePaths[0].Steps, s => s.Kind == VesselEventStepKind.ViewRestored && s.Machine == 1 && s.A == 0);
     }
 }
