@@ -1,4 +1,5 @@
 using Gojo.Encoding.Core.Vessel;
+using Gojo.EncodingC.Vessel.Readings;
 
 namespace Gojo.EncodingC.Vessel.Plan;
 
@@ -6,7 +7,7 @@ namespace Gojo.EncodingC.Vessel.Plan;
 /// Resolves unmet goal terms and physical pressures to structural anchors (recursing through
 /// sockets up to 3 hops) and generates bounded, TryEdit-safe candidate bindings strictly from
 /// the current fork's structure and cross-case sensitivity diffs.</summary>
-public sealed class VesselStaticBindingSource : IVesselBindingSource
+public sealed partial class VesselStaticBindingSource : IVesselBindingSource
 {
     public const int MaxSocketHops = 3;
 
@@ -23,11 +24,11 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
         VesselPhysicalGoal goal)
     {
         var anchors = new List<VesselAnchor>();
-        var seen = new HashSet<(VesselAnchorKind, int, int?, int?, int?, int?, int?, int?, int?)>();
+        var seen = new HashSet<(VesselAnchorKind, int, int?, int?, int?, int?, int?, int?, int?, (int?, int?, VesselRecipePressureKind?))>();
 
         void Add(VesselAnchor a)
         {
-            var key = (a.Kind, a.Machine, a.Cell, a.Pipe, a.WantMask, a.FirstFailTick, a.KindIndex, a.ParcelId, a.ClauseIndex);
+            var key = (a.Kind, a.Machine, a.Cell, a.Pipe, a.WantMask, a.FirstFailTick, a.KindIndex, a.ParcelId, a.ClauseIndex, (a.Socket, a.Recipe, a.RecipePressure));
             if (seen.Add(key))
                 anchors.Add(a);
         }
@@ -160,6 +161,12 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
                             }
                         }
                     }
+                    break;
+                }
+
+                case VesselReadingClause rc when td.Status is VesselTermStatus.Unmet or VesselTermStatus.Unobserved:
+                {
+                    AddReadingAnchors(postZeroMachines, rc.Reading, td, pressure, Add);
                     break;
                 }
 
@@ -417,6 +424,18 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
 
             case VesselAnchorKind.BuriedParcel:
                 EmitBuriedParcel(postZeroMachines, anchor, currentCert, goal, regime, Emit);
+                break;
+
+            case VesselAnchorKind.CarrierNotInRegion:
+                EmitCarrierNotInRegion(postZeroMachines, anchor, currentCert, liveTicks, Emit);
+                break;
+
+            case VesselAnchorKind.ViewOccluded:
+                EmitViewOccluded(postZeroMachines, anchor, currentCert, liveTicks, Emit);
+                break;
+
+            case VesselAnchorKind.RecipeBlocked:
+                EmitRecipeBlocked(postZeroMachines, anchor, currentCert, liveTicks, Emit);
                 break;
         }
 
@@ -1563,5 +1582,283 @@ public sealed class VesselStaticBindingSource : IVesselBindingSource
             return (ep.Peer, machines[ep.Peer].Port[ep.Lane].Index);
         }
         return (mi, ci);
+    }
+}
+
+/// <summary>V5 anchors: a reading used as a goal clause is mined for its V5 roles (region membership, screened view,
+/// recipe), and each anchor proposes only declared-mechanism actuations (recruit / cut of existing pipes and recipes).
+/// The planner never edits an observer's eyes, mints stock, rewrites a recipe, or attaches a hold to pass a goal.</summary>
+public sealed partial class VesselStaticBindingSource
+{
+    /// <summary>Every tick predicate a reading tree is built from (finite, structural walk; no evaluation).</summary>
+    internal static IEnumerable<VesselTickPredicate> PredicatesOf(VesselReading reading)
+    {
+        switch (reading)
+        {
+            case VesselHoldsAt h: yield return h.Predicate; break;
+            case VesselOccursIn o: yield return o.Predicate; break;
+            case VesselPersists p: yield return p.Predicate; break;
+            case VesselAlready a: yield return a.Predicate; break;
+            case VesselJustOccurred j: yield return j.Predicate; break;
+            case VesselInTime i: yield return i.Predicate; break;
+            case VesselNot n:
+                foreach (var x in PredicatesOf(n.Inner)) yield return x;
+                break;
+            case VesselAllOf all:
+                foreach (var m in all.Members)
+                    foreach (var x in PredicatesOf(m)) yield return x;
+                break;
+            case VesselAnyOf any:
+                foreach (var m in any.Members)
+                    foreach (var x in PredicatesOf(m)) yield return x;
+                break;
+            case VesselThen th:
+                foreach (var x in PredicatesOf(th.First)) yield return x;
+                foreach (var x in PredicatesOf(th.Second)) yield return x;
+                break;
+        }
+    }
+
+    private static void AddReadingAnchors(
+        IReadOnlyList<VesselMachine> machines,
+        VesselReading reading,
+        VesselGoalTermDiff td,
+        VesselPressureTrace? pressure,
+        Action<VesselAnchor> add)
+    {
+        foreach (var pred in PredicatesOf(reading))
+        {
+            switch (pred)
+            {
+                case VesselInRegion ir:
+                {
+                    var carrier = ir.ParcelId;
+                    if (carrier is null && ir.Subject.Machine >= 0 && ir.Subject.Machine < machines.Count
+                        && machines[ir.Subject.Machine].Holds.TryGetValue(ir.Subject.Cell, out var held))
+                        carrier = held;
+                    if (carrier is not int id)
+                        break;
+                    var (rm, rc) = ResolveCellOwner(machines, ir.Region.Machine, ir.Region.Cell);
+                    add(new VesselAnchor(VesselAnchorKind.CarrierNotInRegion, rm, rc, null, td.FirstFailTick, null, [], [], td.CaseIndex, ParcelId: id, ClauseIndex: td.ClauseIndex));
+                    break;
+                }
+                case VesselViewOccluded vo:
+                    add(new VesselAnchor(VesselAnchorKind.ViewOccluded, vo.Machine, null, null, td.FirstFailTick, null, [], [], td.CaseIndex, ClauseIndex: td.ClauseIndex, Socket: vo.Socket));
+                    break;
+                case VesselSocketWordIn sw when IsScreenable(machines, sw.Machine, sw.Socket):
+                    add(new VesselAnchor(VesselAnchorKind.ViewOccluded, sw.Machine, null, null, td.FirstFailTick, null, [], [], td.CaseIndex, ClauseIndex: td.ClauseIndex, Socket: sw.Socket));
+                    break;
+                case VesselSocketUnread su when IsScreenable(machines, su.Machine, su.Socket):
+                    add(new VesselAnchor(VesselAnchorKind.ViewOccluded, su.Machine, null, null, td.FirstFailTick, null, [], [], td.CaseIndex, ClauseIndex: td.ClauseIndex, Socket: su.Socket));
+                    break;
+                case VesselRecipeFired or VesselRecipeBlocked:
+                {
+                    var (fm, fr) = pred switch
+                    {
+                        VesselRecipeFired f => (f.Machine, f.Recipe),
+                        VesselRecipeBlocked b => (b.Machine, b.Recipe),
+                        _ => (-1, -1)
+                    };
+                    if (pressure is null)
+                        break;
+                    var kinds = new HashSet<VesselRecipePressureKind>();
+                    foreach (var d in pressure.RecipeDetails)
+                    {
+                        if (d.Machine != fm || d.Recipe != fr || d.Kind == VesselRecipePressureKind.WorkCapped || !kinds.Add(d.Kind))
+                            continue;
+                        add(new VesselAnchor(VesselAnchorKind.RecipeBlocked, fm, d.Cell, null, d.Tick, null, [], [], td.CaseIndex,
+                            KindIndex: d.KindIndex, ClauseIndex: td.ClauseIndex, Recipe: fr, RecipePressure: d.Kind));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    private static bool IsScreenable(IReadOnlyList<VesselMachine> machines, int mi, int socket) =>
+        mi >= 0 && mi < machines.Count && machines[mi].SocketGates.ContainsKey(socket);
+
+    // ---- emitters --------------------------------------------------------------
+
+    private static (int Src, int Dst) Ends(VesselPipe p) => p.Neg ? (p.B, p.A) : (p.A, p.B);
+
+    /// <summary>Emits a single actuation of pipe <paramref name="k"/> on machine <paramref name="mi"/> at each live tick:
+    /// <c>recruit</c> when it is dormant and <paramref name="wantOn"/>, <c>cut</c> when it runs and not <paramref name="wantOn"/>.</summary>
+    private static void ActuatePipe(
+        IReadOnlyList<VesselMachine> machines, int mi, int k, bool wantOn, IReadOnlyList<int> liveTicks, Action<VesselSkeletonBinding?> emit, string lens)
+    {
+        var p = machines[mi].Pipes[k];
+        if (p.Active == wantOn)
+            return;
+        var verb = wantOn ? "recruit" : "cut";
+        foreach (var t in liveTicks)
+            emit(new VesselSkeletonBinding(lens, VesselEditClass.Actuate, [new VesselTimedEdit(mi, t, $"{verb} {k}")]));
+    }
+
+    /// <summary>Actuates every declared pipe with a resolved source (<paramref name="fromOwner"/>) or destination
+    /// (<paramref name="toOwner"/>) owner cell: dormant ones are recruited when <paramref name="recruit"/>, running ones cut when <paramref name="cut"/>.</summary>
+    private static void ActuateTouching(
+        IReadOnlyList<VesselMachine> machines,
+        (int M, int C)? fromOwner,
+        (int M, int C)? toOwner,
+        bool recruit,
+        bool cut,
+        IReadOnlyList<int> liveTicks,
+        Action<VesselSkeletonBinding?> emit,
+        string lens)
+    {
+        for (var mi = 0; mi < machines.Count; mi++)
+        {
+            var m = machines[mi];
+            for (var k = 0; k < m.Pipes.Count; k++)
+            {
+                var (s, d) = Ends(m.Pipes[k]);
+                var so = ResolveCellOwner(machines, mi, s);
+                var dO = ResolveCellOwner(machines, mi, d);
+                var hit = (fromOwner is { } f && so == f) || (toOwner is { } t && dO == t);
+                if (!hit)
+                    continue;
+                if (recruit) ActuatePipe(machines, mi, k, wantOn: true, liveTicks, emit, lens);
+                if (cut) ActuatePipe(machines, mi, k, wantOn: false, liveTicks, emit, lens);
+            }
+        }
+    }
+
+    private static VesselTickSnapshot? FrameOf(VesselPathCertificate cert, VesselAnchor anchor)
+    {
+        if (anchor.CaseIndex >= cert.Pressures.Count || cert.Pressures[anchor.CaseIndex] is not { Snapshots.Count: > 0 } pr)
+            return null;
+        var t = anchor.FirstFailTick is int ft && ft >= 0 && ft < pr.Snapshots.Count ? ft : 0;
+        return pr.Snapshots[t];
+    }
+
+    /// <summary>Moves a carrier toward a region: recruit a dormant pipe that delivers into the region cell, or one that
+    /// takes the carrier out of the cell it currently sits in.</summary>
+    private static void EmitCarrierNotInRegion(
+        IReadOnlyList<VesselMachine> machines, VesselAnchor anchor, VesselPathCertificate cert, IReadOnlyList<int> liveTicks, Action<VesselSkeletonBinding?> emit)
+    {
+        if (anchor.Cell is not int rc || anchor.ParcelId is not int id)
+            return;
+        (int, int)? host = FrameOf(cert, anchor) is { } snap && VesselContainment.ParcelHost(snap, id) is { } h ? (h.Machine, h.Cell) : null;
+        ActuateTouching(machines, fromOwner: null, toOwner: (anchor.Machine, rc), recruit: true, cut: false, liveTicks, emit, "carry-into-region");
+        if (host is { } hc)
+            ActuateTouching(machines, fromOwner: hc, toOwner: null, recruit: true, cut: false, liveTicks, emit, "carry-out-of-host");
+    }
+
+    /// <summary>Cells a gate reference depends on: follows Goal references, bounded Socket relays (up to depth 4),
+    /// read gauge cells, and membership landmark subject/region/carrier hosts.</summary>
+    private static IEnumerable<(int M, int C)> GaugeCells(
+        IReadOnlyList<VesselMachine> machines,
+        int mi,
+        VesselRef gateRef,
+        VesselTickSnapshot? frame,
+        HashSet<(int, VesselRef)>? visited = null,
+        int depth = 0)
+    {
+        if (depth > 4 || mi < 0 || mi >= machines.Count)
+            yield break;
+        visited ??= [];
+        if (!visited.Add((mi, gateRef)))
+            yield break;
+        var m = machines[mi];
+        if (gateRef.Kind == VesselRefKind.Goal)
+        {
+            if (gateRef.Index >= 0 && gateRef.Index < m.Goals.Count)
+                foreach (var c in GaugeCells(machines, mi, m.Goals[gateRef.Index].Ref, frame, visited, depth + 1))
+                    yield return c;
+            yield break;
+        }
+        if (gateRef.Kind == VesselRefKind.Socket)
+        {
+            if (gateRef.Index >= 0 && gateRef.Index < m.Sockets.Count)
+            {
+                var sep = m.Sockets[gateRef.Index];
+                if (!sep.Formal && sep.Peer >= 0 && sep.Peer < machines.Count && sep.Lane >= 0 && sep.Lane < machines[sep.Peer].Port.Count)
+                {
+                    foreach (var c in GaugeCells(machines, sep.Peer, machines[sep.Peer].Port[sep.Lane], frame, visited, depth + 1))
+                        yield return c;
+                }
+            }
+            yield break;
+        }
+        if (gateRef.Kind != VesselRefKind.Landmark)
+            yield break;
+        if (gateRef.Index < 0 || gateRef.Index >= m.Marks.Count)
+            yield break;
+        var mk = m.Marks[gateRef.Index];
+        if (mk.Kind == VesselMarkKind.InRegion && mk.PathCell is int sc && mk.RegionCell is int rc)
+        {
+            yield return ResolveCellOwner(machines, mi, sc);
+            yield return ResolveCellOwner(machines, mi, rc);
+            if (m.Holds.TryGetValue(sc, out var id) && frame is not null && VesselContainment.ParcelHost(frame, id) is { } h)
+                yield return (h.Machine, h.Cell);
+            yield break;
+        }
+        if (mk.Kind == VesselMarkKind.Read && mk.Atom is { Length: >= 2 } atom && atom[0] is 'n' or 'm')
+        {
+            var digits = atom[1..];
+            var hash = digits.IndexOf('#');
+            if (hash >= 0) digits = digits[..hash];
+            if (int.TryParse(digits, out var c))
+                yield return ResolveCellOwner(machines, mi, c);
+        }
+    }
+
+    /// <summary>Changes what screens a socket by actuating the pipes that fill or empty the cells its view gates read
+    /// (moving the curtain). Never proposes <c>gate</c>/<c>ungate</c> on the socket itself.</summary>
+    private static void EmitViewOccluded(
+        IReadOnlyList<VesselMachine> machines, VesselAnchor anchor, VesselPathCertificate cert, IReadOnlyList<int> liveTicks, Action<VesselSkeletonBinding?> emit)
+    {
+        if (anchor.Socket is not int j || anchor.Machine < 0 || anchor.Machine >= machines.Count)
+            return;
+        if (!machines[anchor.Machine].SocketGates.TryGetValue(j, out var gates))
+            return;
+        var frame = FrameOf(cert, anchor);
+        foreach (var g in gates)
+            foreach (var cell in GaugeCells(machines, anchor.Machine, g.Ref, frame))
+                ActuateTouching(machines, cell, cell, recruit: true, cut: true, liveTicks, emit, "move-the-screen");
+    }
+
+    /// <summary>Unblocks a recipe by its structured reason: recruit a spare recipe; satisfy its gate by moving what the
+    /// gate reads; supply a short input or cut a rival draining it; drain a full cell or cut what fills it.</summary>
+    private static void EmitRecipeBlocked(
+        IReadOnlyList<VesselMachine> machines, VesselAnchor anchor, VesselPathCertificate cert, IReadOnlyList<int> liveTicks, Action<VesselSkeletonBinding?> emit)
+    {
+        if (anchor.Recipe is not int r || anchor.Machine < 0 || anchor.Machine >= machines.Count)
+            return;
+        var m = machines[anchor.Machine];
+        if (r < 0 || r >= m.Recipes.Count)
+            return;
+        var recipe = m.Recipes[r];
+        (int, int)? cell = anchor.Cell is int c ? ResolveCellOwner(machines, anchor.Machine, c) : null;
+        switch (anchor.RecipePressure)
+        {
+            case VesselRecipePressureKind.SpareInactive:
+                if (!recipe.Active)
+                    foreach (var t in liveTicks)
+                        emit(new VesselSkeletonBinding("recruit-recipe", VesselEditClass.Actuate, [new VesselTimedEdit(anchor.Machine, t, $"recruit R{r}")]));
+                break;
+            case VesselRecipePressureKind.GateClosed:
+                var frame = FrameOf(cert, anchor);
+                foreach (var g in recipe.Gates)
+                    foreach (var gc in GaugeCells(machines, anchor.Machine, g.Ref, frame))
+                        ActuateTouching(machines, gc, gc, recruit: true, cut: false, liveTicks, emit, "open-recipe-gate");
+                break;
+            case VesselRecipePressureKind.InputShort:
+            case VesselRecipePressureKind.InputContested:
+                if (cell is { } ic)
+                {
+                    ActuateTouching(machines, null, ic, recruit: true, cut: false, liveTicks, emit, "supply-input");
+                    ActuateTouching(machines, ic, null, recruit: false, cut: true, liveTicks, emit, "cut-rival");
+                }
+                break;
+            case VesselRecipePressureKind.RoomShort:
+                if (cell is { } oc)
+                {
+                    ActuateTouching(machines, oc, null, recruit: true, cut: false, liveTicks, emit, "drain-room");
+                    ActuateTouching(machines, null, oc, recruit: false, cut: true, liveTicks, emit, "stop-filling");
+                }
+                break;
+        }
     }
 }

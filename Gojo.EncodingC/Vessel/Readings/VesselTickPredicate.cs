@@ -90,6 +90,8 @@ public sealed record VesselSocketUnread(int Machine, int Socket) : VesselTickPre
     public override VesselReadingResult At(VesselCaseObservation obs, int tick)
     {
         var cause = obs.SocketWord(tick, Machine, Socket, out var w);
+        if (cause == VesselUnknownCause.Occluded)
+            return VesselReadingResult.Met(tick); // a screened socket is definitely unread
         if (cause != VesselUnknownCause.None)
             return VesselReadingResult.Unknown(cause);
         return VesselReadingResult.Of(w == VesselWords.AllMask, tick);

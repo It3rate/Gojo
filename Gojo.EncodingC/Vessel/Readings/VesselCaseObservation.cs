@@ -55,6 +55,12 @@ public sealed class VesselCaseObservation
     public IReadOnlyList<VesselUnitTransfer> UnitTransfers => Trace?.UnitTransfers ?? [];
     public IReadOnlyList<VesselPressure> Events => Trace?.Events ?? [];
     public IReadOnlyList<VesselIdPressureDetail> IdentityDetails => Trace?.IdentityDetails ?? [];
+    public IReadOnlyList<VesselRecipeFiring> RecipeFirings => Trace?.RecipeFirings ?? [];
+    public IReadOnlyList<VesselRecipeDetail> RecipeDetails => Trace?.RecipeDetails ?? [];
+    public IReadOnlyList<VesselViewDetail> ViewDetails => Trace?.ViewDetails ?? [];
+
+    /// <summary>The recorded post-tick frame at <paramref name="t"/>, or null when that tick was not observed.</summary>
+    public VesselTickSnapshot? SnapshotAt(int t) => TickCause(t) == VesselUnknownCause.None ? Trace!.Snapshots[t] : null;
 
     /// <summary>Validates that tracked individual <paramref name="parcelId"/> is a positive ID bound in this case.</summary>
     public VesselUnknownCause ValidateParcelId(int parcelId)
@@ -261,6 +267,8 @@ public sealed class VesselCaseObservation
             return VesselUnknownCause.AbsentRole;
         if (sockets[socket].Formal)
             return VesselUnknownCause.OpenSlot;
+        if (snap.States[machine].IsSocketOccluded(socket))
+            return VesselUnknownCause.Occluded;
         var k = snap.States[machine].K;
         word = socket < k.Length ? k[socket] : VesselWords.AllMask;
         return VesselUnknownCause.None;
@@ -334,7 +342,8 @@ public sealed class VesselCaseObservation
         foreach (var d in IdentityDetails)
         {
             if (d.Tick == t && d.Machine == machine && d.Pipe == pipe
-                && d.Kind is VesselIdPressureKind.HeadBlocked or VesselIdPressureKind.OrderHeld or VesselIdPressureKind.BlockedByOrder)
+                && d.Kind is VesselIdPressureKind.HeadBlocked or VesselIdPressureKind.OrderHeld or VesselIdPressureKind.BlockedByOrder
+                    or VesselIdPressureKind.HoldInMotion or VesselIdPressureKind.CarrierErasureHeld or VesselIdPressureKind.ContainmentDepth)
                 return VesselReadingResult.Met(t);
         }
         var unknownCause = VesselUnknownCause.None;
@@ -394,24 +403,28 @@ public sealed class VesselCaseObservation
             return VesselReadingResult.Unmet(t);
         var pm = byM[machine][pipe];
         var edited = t < _editedTicks.Length && _editedTicks[t];
+        var pre = PreTick(t);
         if (pm.Use is VesselRef useRef)
         {
-            if (edited)
+            if (edited && pre is null)
                 return VesselReadingResult.Unknown(VesselUnknownCause.Unobserved);
-            var step = ReadUseStep(t - 1, machine, useRef, pm.Neg);
-            if (step > 0) return VesselReadingResult.Of(EndpointCanPay(t, machine, pm.A, pm.KindMask, pm.Cost, edited: false), t);
-            if (step < 0) return VesselReadingResult.Of(EndpointCanPay(t, machine, pm.B, pm.KindMask, pm.Cost, edited: false), t);
+            var step = ReadUseStep(pre?.States[machine] ?? (TickCause(t - 1) == VesselUnknownCause.None ? Snap(t - 1).States[machine] : null), useRef, pm.Neg);
+            if (step > 0) return VesselReadingResult.Of(EndpointCanPay(t, machine, pm.A, pm.KindMask, pm.Cost, edited: pre is not null), t);
+            if (step < 0) return VesselReadingResult.Of(EndpointCanPay(t, machine, pm.B, pm.KindMask, pm.Cost, edited: pre is not null), t);
             return VesselReadingResult.Unmet(t);
         }
         var src = pm.Neg ? pm.B : pm.A;
         return VesselReadingResult.Of(EndpointCanPay(t, machine, src, pm.KindMask, pm.Cost, edited), t);
     }
 
-    private int ReadUseStep(int prevTick, int machine, VesselRef useRef, bool neg)
+    /// <summary>The exact recorded start-of-tick frame of an edited tick (after <c>Apply(t)</c>), when Core captured one.</summary>
+    private VesselTickSnapshot? PreTick(int t) =>
+        Executed && Trace!.PreTickSnapshots.TryGetValue(t, out var pre) ? pre : null;
+
+    private static int ReadUseStep(VesselMachineState? st, VesselRef useRef, bool neg)
     {
-        if (TickCause(prevTick) != VesselUnknownCause.None)
+        if (st is null)
             return 0;
-        var st = Snap(prevTick).States[machine];
         var word = useRef.Kind switch
         {
             VesselRefKind.Landmark when useRef.Index >= 0 && useRef.Index < st.L.Length => st.L[useRef.Index],
@@ -428,10 +441,14 @@ public sealed class VesselCaseObservation
 
     private bool EndpointCanPay(int tick, int machine, int localCell, int pipeMask, int cost, bool edited)
     {
+        // An edited tick with a recorded pre-tick frame reads that exact frame (topology after the edit, stock before the tick).
+        var pre = edited ? PreTick(tick) : null;
         var topoTick = edited ? tick : tick - 1;
         if (ResolveCell(topoTick, machine, localCell, out var om, out var oc, allowExterior: true) != VesselUnknownCause.None)
             return false;
-        var snap = Snap(topoTick);
+        var snap = pre ?? Snap(topoTick);
+        if (pre is not null)
+            edited = false;
         var localTopo = snap.Topology[machine];
         var ownerTopo = snap.Topology[om];
         if (ownerTopo.Cap[oc] is null)

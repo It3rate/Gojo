@@ -25,7 +25,9 @@ public enum VesselUnknownCause
     /// <summary>The certifier refused the case (edit, stitch, or world refusal).</summary>
     Refused,
     /// <summary>The reading names a machine, cell, pipe, or socket that does not exist.</summary>
-    AbsentRole
+    AbsentRole,
+    /// <summary>V5: the observer's own view gate closed the socket (a screen hid it); distinct from an unread producer.</summary>
+    Occluded
 }
 
 /// <summary>Result of one reading: truth, the distinct unknown cause, and an optional witness tick.</summary>

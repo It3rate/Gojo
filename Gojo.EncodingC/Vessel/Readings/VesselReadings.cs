@@ -86,6 +86,40 @@ public static class VesselReadings
         return (cases, new VesselReadingContext(dict), cert);
     }
 
+    /// <summary>Builds one <see cref="VesselCaseObservation"/> over an already certified case trace (no second run).</summary>
+    internal static VesselCaseObservation ObservationOf(
+        IReadOnlyList<VesselMachine> machines,
+        int ticks,
+        IReadOnlyList<VesselTimedEdit> edits,
+        VesselPressureTrace? trace,
+        bool meterExhausted = false)
+    {
+        var cause = trace is null
+            ? (meterExhausted ? VesselUnknownCause.BudgetExhausted : VesselUnknownCause.Refused)
+            : trace.Refusal == VesselTraceRefusalKind.AbsentRole
+                ? VesselUnknownCause.AbsentRole
+                : trace.Refusal != VesselTraceRefusalKind.None || trace.WorldRefusalCount > 0
+                    || trace.StructuralRefusals.Count > 0 || trace.QuantumWorkCapped
+                    ? VesselUnknownCause.Refused
+                    : VesselUnknownCause.None;
+        var (pipesByTick, editedTicks) = cause == VesselUnknownCause.None
+            ? BuildCasePipesByTick(machines, ticks, edits)
+            : ([], []);
+        return new VesselCaseObservation(ticks, cause, cause == VesselUnknownCause.None ? trace : null, pipesByTick, editedTicks);
+    }
+
+    /// <summary>Builds a single-case (factual) reading context over an already certified case trace, so a goal clause can
+    /// evaluate a reading on the replay that produced it (no second run).</summary>
+    internal static VesselReadingContext ContextOf(
+        IReadOnlyList<VesselMachine> machines,
+        int ticks,
+        IReadOnlyList<VesselTimedEdit> edits,
+        VesselPressureTrace? trace) =>
+        new(new Dictionary<string, VesselCaseObservation>
+        {
+            [VesselIntervention.Factual.Key] = ObservationOf(machines, ticks, edits, trace)
+        });
+
     /// <summary>Captures per-tick pipe metadata and edited-tick flags for one case by replaying its probe edits via Core
     /// <see cref="VesselEdits.TryApply"/> on fresh clones (zero edit-string parsing, caller untouched).</summary>
     private static (VesselPipeMeta[][][] Pipes, bool[] EditedTicks) BuildCasePipesByTick(

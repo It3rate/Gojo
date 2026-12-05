@@ -5,6 +5,10 @@ public static class VesselLimits
 {
     public const int MaxKinds = 4;
     public const int MaxQuantumWorkPerTick = 4096;
+    /// <summary>V5: maximum nesting depth of ride-along holds (a hold on a carrier inside a hold counts 2).</summary>
+    public const int MaxCarrierDepth = 8;
+    /// <summary>V5: maximum number of terms on either side of one local recipe.</summary>
+    public const int MaxRecipeTerms = 4;
 }
 
 /// <summary>Local cell ordering discipline on owned finite cells.
@@ -50,7 +54,16 @@ public enum VesselStructuralRefusalKind
     UnsupportedIdentityCost,
     OrderedFillRefused,
     CapBelowQueueLength,
-    QuantumWorkCapExceeded
+    QuantumWorkCapExceeded,
+    InvalidHold,
+    UnknownCarrier,
+    CarrierCycle,
+    ContainmentDepth,
+    InvalidViewGate,
+    InvalidRecipe,
+    RecipeOnProxy,
+    RecipeExteriorRefused,
+    RecipeOnOrdered
 }
 
 /// <summary>Structured model/parse/stitch/runtime refusal emitted as data (never parsed from English text).</summary>
@@ -131,7 +144,13 @@ public enum VesselIdPressureKind
     HeadBlocked,
     OrderHeld,
     BlockedByOrder,
-    IdentityErased
+    IdentityErased,
+    /// <summary>V5: a carrier waits because its destination hold rides on a carrier that is itself offered to move this tick.</summary>
+    HoldInMotion,
+    /// <summary>V5: a carrier waits because arriving would nest its holds deeper than <see cref="VesselLimits.MaxCarrierDepth"/>.</summary>
+    ContainmentDepth,
+    /// <summary>V5: a carrier waits because the destination would erase its identity (Bag, exterior, or coarsened seam).</summary>
+    CarrierErasureHeld
 }
 
 /// <summary>One structured identity/ordering pressure witness.</summary>
@@ -156,7 +175,13 @@ public sealed record VesselMachineTopology(
     IReadOnlyList<VesselCellDiscipline> Disciplines,
     int MarkCount,
     int GoalCount,
-    IReadOnlyList<VesselEndpoint> Sockets);
+    IReadOnlyList<VesselEndpoint> Sockets)
+{
+    /// <summary>V5 ride-along holds (local owned cell -> carrier parcel ID) live at this tick; empty when none.</summary>
+    public IReadOnlyDictionary<int, int> Holds { get; init; } = new Dictionary<int, int>();
+    /// <summary>V5 number of local recipes declared at this tick.</summary>
+    public int RecipeCount { get; init; }
+}
 
 /// <summary>Per-tick live state + topology snapshot captured by <see cref="VesselPressureRead.Record"/>.</summary>
 public sealed record VesselTickSnapshot(
@@ -185,4 +210,8 @@ internal sealed record VesselTickTelemetry(
     IReadOnlyList<VesselTypedAcceptedTransfer> AggregatedTypedTransfers,
     IReadOnlyList<VesselIdPressureDetail> IdentityDetails,
     IReadOnlyDictionary<int, int[]> AcceptedIntoCellByKind,
-    bool QuantumWorkCapped);
+    bool QuantumWorkCapped)
+{
+    public IReadOnlyList<VesselRecipeFiring> RecipeFirings { get; init; } = [];
+    public IReadOnlyList<VesselRecipeDetail> RecipeDetails { get; init; } = [];
+}

@@ -86,7 +86,9 @@ public enum VesselMarkKind
 {
     Read,
     Path,
-    Open
+    Open,
+    /// <summary>V5 membership landmark <c>L in &lt;cell&gt; &lt;region&gt;</c>: <c>+</c> inside at any depth, <c>-</c> elsewhere.</summary>
+    InRegion
 }
 
 public sealed class VesselMark
@@ -103,6 +105,8 @@ public sealed class VesselMark
     public int? AtomKind { get; set; }
     /// <summary>Optional V4 local kind selector on <see cref="MarkAtom"/> (<c>n&lt;c&gt;#&lt;k&gt;</c>).</summary>
     public int? ThresholdKind { get; set; }
+    /// <summary>V5 region cell of an <see cref="VesselMarkKind.InRegion"/> landmark (its subject cell is <see cref="PathCell"/>).</summary>
+    public int? RegionCell { get; set; }
 
     public VesselMark(
         VesselMarkKind kind,
@@ -143,7 +147,7 @@ public sealed class VesselMark
         return 0;
     }
 
-    public VesselMark Clone() => new(Kind, Atom, MarkInt, MarkAtom, Resolution, Edge, PathCell, Support, AtomKind, ThresholdKind);
+    public VesselMark Clone() => new(Kind, Atom, MarkInt, MarkAtom, Resolution, Edge, PathCell, Support, AtomKind, ThresholdKind) { RegionCell = RegionCell };
 }
 
 public readonly record struct VesselGoal(VesselRef Ref, int Want)
@@ -198,6 +202,15 @@ public sealed class VesselMachineState
     public int[][]? Vec { get; set; }
     /// <summary>V4 per-cell ordered parcel lists (<c>null</c> on pure V3 scalar fast-path).</summary>
     public List<VesselParcel>[]? Parcels { get; set; }
+    /// <summary>V5 per-recipe firings this tick (read by atom <c>x&lt;r&gt;</c>).</summary>
+    public int[] X { get; set; } = [];
+    /// <summary>V5 per-recipe payable firings held specifically by room this tick (read by atom <c>z&lt;r&gt;</c>).</summary>
+    public int[] Z { get; set; } = [];
+    /// <summary>V5 sparse set of occluded socket indices (null when no socket is occluded; unbounded index range).</summary>
+    public HashSet<int>? KOccluded { get; set; }
+
+    /// <summary>True iff socket <paramref name="socketIndex"/> is currently occluded by a closed view gate.</summary>
+    public bool IsSocketOccluded(int socketIndex) => KOccluded is not null && KOccluded.Contains(socketIndex);
 
     public VesselMachineState Clone() => new()
     {
@@ -214,7 +227,10 @@ public sealed class VesselMachineState
         K = [.. K],
         A = [.. A],
         Vec = Vec is null ? null : Vec.Select(v => (int[])v.Clone()).ToArray(),
-        Parcels = Parcels is null ? null : Parcels.Select(l => new List<VesselParcel>(l)).ToArray()
+        Parcels = Parcels is null ? null : Parcels.Select(l => new List<VesselParcel>(l)).ToArray(),
+        X = [.. X],
+        Z = [.. Z],
+        KOccluded = KOccluded is { Count: > 0 } ? [.. KOccluded] : null
     };
 }
 
@@ -323,7 +339,7 @@ public static partial class VesselParser
             var h = t[0];
             if (h == "V")
             {
-                if (t.Length != 2 || (t[1] != "2" && t[1] != "3" && t[1] != "4"))
+                if (t.Length != 2 || (t[1] != "2" && t[1] != "3" && t[1] != "4" && t[1] != "5"))
                     refusals.Add(new VesselStructuralRefusal(null, lineNo, VesselStructuralRefusalKind.VersionTokenMismatch, Message: $"Unsupported version line: '{raw}'"));
                 continue;
             }
@@ -369,6 +385,14 @@ public static partial class VesselParser
                 case "C":
                 {
                     var cellIdx = m.Cap.Count;
+                    if (t.Length >= 3 && t[^1].StartsWith('^'))
+                    {
+                        if (VesselText.TryParseInt(t[^1][1..], out var holdId))
+                            m.Holds[cellIdx] = holdId;
+                        else
+                            refusals.Add(new VesselStructuralRefusal(mi, cellIdx, VesselStructuralRefusalKind.InvalidHold, Message: $"Bad hold suffix in '{raw}'"));
+                        t = t[..^1];
+                    }
                     if (t.Length < 2)
                     {
                         refusals.Add(new VesselStructuralRefusal(mi, cellIdx, VesselStructuralRefusalKind.Structural, Message: $"Bad cell line: '{raw}'"));
@@ -533,6 +557,17 @@ public static partial class VesselParser
                     break;
                 }
 
+                case "R":
+                case "R~":
+                case "R!":
+                {
+                    if (!VesselText.TryParseRecipe(t[1..], spare: h == "R~", m.KindCount, out var recipe, out var rWhy, cut: h == "R!"))
+                        refusals.Add(new VesselStructuralRefusal(mi, m.Recipes.Count, VesselStructuralRefusalKind.InvalidRecipe, Message: $"{rWhy} in '{raw}'."));
+                    else
+                        m.Recipes.Add(recipe!);
+                    break;
+                }
+
                 case "L":
                 {
                     if (!VesselText.TryParseLandmark(t[1..], out var lm, out var why, out var rk, m.KindCount))
@@ -594,10 +629,30 @@ public static partial class VesselParser
                 case "K":
                 {
                     string? sWhy = null;
-                    if (t.Length != 2 || !VesselText.TryParseEndpoint(t[1], out var sep, out sWhy))
+                    if (t.Length < 2 || !VesselText.TryParseEndpoint(t[1], out var sep, out sWhy))
+                    {
                         refusals.Add(new VesselStructuralRefusal(mi, lineNo, VesselStructuralRefusalKind.Structural, Message: $"{sWhy ?? "Bad socket"} in '{raw}'"));
-                    else
-                        m.Sockets.Add(sep);
+                        break;
+                    }
+                    var viewGates = new List<VesselGate>();
+                    var gatesOk = true;
+                    for (var i = 2; i < t.Length; i++)
+                    {
+                        if (!t[i].StartsWith('?') || !VesselText.TryParseGate(t[i][1..], out var vg, out _))
+                        {
+                            gatesOk = false;
+                            break;
+                        }
+                        viewGates.Add(vg);
+                    }
+                    if (!gatesOk)
+                    {
+                        refusals.Add(new VesselStructuralRefusal(mi, m.Sockets.Count, VesselStructuralRefusalKind.InvalidViewGate, Message: $"Bad socket view gate in '{raw}'"));
+                        break;
+                    }
+                    if (viewGates.Count > 0)
+                        m.SocketGates[m.Sockets.Count] = viewGates;
+                    m.Sockets.Add(sep);
                     break;
                 }
 

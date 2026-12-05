@@ -370,6 +370,39 @@ public static class VesselStitch
             maps.Add(map);
         }
 
+        // Two-pass V5 hold rebasing: prefer the hold machine's own part map; if absent locally, resolve only when
+        // uniquely present in exactly one other part; missing or ambiguous cross-part IDs map to 0 (UnknownCarrier).
+        for (var mi = 0; mi < rebasedParts.Count; mi++)
+        {
+            var clone = rebasedParts[mi];
+            if (clone.Holds.Count == 0)
+                continue;
+            var localMap = maps[mi];
+            foreach (var hc in clone.Holds.Keys.ToList())
+            {
+                var oldId = clone.Holds[hc];
+                if (localMap.TryGetValue(oldId, out var nh))
+                {
+                    clone.Holds[hc] = nh;
+                    continue;
+                }
+                int? crossHit = null;
+                var ambiguous = false;
+                for (var oi = 0; oi < maps.Count; oi++)
+                {
+                    if (oi == mi || !maps[oi].TryGetValue(oldId, out var cand))
+                        continue;
+                    if (crossHit is not null)
+                    {
+                        ambiguous = true;
+                        break;
+                    }
+                    crossHit = cand;
+                }
+                clone.Holds[hc] = !ambiguous && crossHit is int cid ? cid : 0;
+            }
+        }
+
         var res = Stitch(rebasedParts, bindings);
         return res with { OldToNewParcelIds = maps };
     }

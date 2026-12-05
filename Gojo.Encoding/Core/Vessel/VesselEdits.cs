@@ -1,5 +1,24 @@
 namespace Gojo.Encoding.Core.Vessel;
 
+/// <summary>What one edit does to the world (never who may do it: policy lives with the planner's regimes).</summary>
+[Flags]
+public enum VesselEditEffect
+{
+    None = 0,
+    /// <summary>Switches a declared mechanism on or off, or binds a declared slot (cut, recruit, plug).</summary>
+    Actuation = 1,
+    /// <summary>Changes routing, gating or structure without creating stock.</summary>
+    Wiring = 2,
+    /// <summary>Creates or rewrites material stock (fill, pre-filled or exterior cells).</summary>
+    Stock = 4,
+    /// <summary>Rewrites a law: capacity, landmarks, goals, or recipe coefficients.</summary>
+    Law = 8,
+    /// <summary>Changes what an observer can see (socket view gates).</summary>
+    View = 16,
+    /// <summary>Attaches or detaches a ride-along hold.</summary>
+    Containment = 32
+}
+
 /// <summary>T+1 edits and step-by-step construction. Every edit is validated before
 /// anything is changed, so a refused edit leaves the machine exactly as it was
 /// (refusal as data, canonical prompt §9.3).</summary>
@@ -56,8 +75,11 @@ public static partial class VesselEdits
             ? m.MachineIndex
             : (scope is not null && machineIndex >= 0 && machineIndex < scope.Count ? machineIndex : 0);
         var isV4Context = allMachines.Any(x => !x.IsPlainV3)
-            || op == "mask"
-            || args.Any(a => a.Contains('#') || a.Contains(',') || a.Contains('['));
+            || op is "mask" or "hold" or "recipe"
+            || (op == "socket" && args.Length > 1)
+            || (op == "landmark" && args.Length > 0 && args[0] == "in")
+            || (args.Length > 0 && (args[0].StartsWith('R') || args[0].StartsWith('K')) && op is "gate" or "ungate" or "cut" or "recruit" or "width" or "spare")
+            || args.Any(a => a.Contains('#') || a.Contains(',') || a.Contains('[') || a.StartsWith('^'));
 
         // V4 pre-checks BEFORE mutating
         if (op == "fill" && args.Length >= 1 && VesselText.TryParseNonNegative(args[0], out var fci) && fci < m.Cap.Count)
@@ -126,6 +148,9 @@ public static partial class VesselEdits
             m.Joins = snapTemplate.Joins;
             m.Port = snapTemplate.Port;
             m.Sockets = snapTemplate.Sockets;
+            m.Holds = snapTemplate.Holds;
+            m.SocketGates = snapTemplate.SocketGates;
+            m.Recipes = snapTemplate.Recipes;
             m.State = snapState;
         }
 
@@ -158,6 +183,11 @@ public static partial class VesselEdits
             var body = args[0].StartsWith('K') ? args[0][1..] : args[0];
             if (VesselText.TryParseNonNegative(body, out var sj))
                 pluggedSocket = sj;
+        }
+        else if (op is "gate" or "ungate" && args.Length >= 1 && args[0].StartsWith('K')
+            && VesselText.TryParseNonNegative(args[0][1..], out var gsj))
+        {
+            pluggedSocket = gsj;
         }
 
         commit();
@@ -210,7 +240,7 @@ public static partial class VesselEdits
                     return false;
                 }
             }
-            else if (op is "add" or "spare")
+            else if (op is "add" or "spare" && !(op == "spare" && args.Length > 0 && args[0] == "R"))
             {
                 var addedPipe = m.Pipes[^1];
                 foreach (var end in new[] { addedPipe.A, addedPipe.B })
@@ -338,6 +368,7 @@ public static partial class VesselEdits
         {
             'f' or 't' or 'b' or 'd' => m.Pipes.Count,
             'g' or 'r' or 's' => m.Goals.Count,
+            'x' or 'z' => m.Recipes.Count,
             _ => m.Cap.Count
         };
         return i < limit ? null : $"atom '{atom}' reads index {i}, but only {limit} exist";
@@ -363,6 +394,9 @@ public static partial class VesselEdits
     {
         VesselMarkKind.Path => mk.PathCell!.Value < m.Cap.Count ? null : $"path landmark on cell {mk.PathCell}, which does not exist",
         VesselMarkKind.Read => CheckAtom(m, mk.Atom) ?? CheckAtom(m, mk.MarkAtom),
+        VesselMarkKind.InRegion => mk.PathCell!.Value < m.Cap.Count && mk.RegionCell!.Value < m.Cap.Count
+            ? null
+            : $"membership landmark on cells {mk.PathCell}/{mk.RegionCell}, which do not both exist",
         _ => null
     };
 
@@ -378,6 +412,8 @@ public static partial class VesselEdits
         refusal = null;
         structuredRefusal = VesselStructuralRefusalKind.None;
         int k, i, j;
+        if (PlanV5(m, op, a, out refusal, out structuredRefusal, out var v5) is true)
+            return v5;
         switch (op)
         {
             case "mask":
@@ -500,8 +536,18 @@ public static partial class VesselEdits
                         m.InitialN.Add(0);
                     };
                 }
-                if (a.Length == 2 && VesselText.TryParseNonNegative(a[0], out var cap))
+                if (a.Length is 2 or 3 && VesselText.TryParseNonNegative(a[0], out var cap))
                 {
+                    int? holdCarrier = null;
+                    if (a.Length == 3)
+                    {
+                        if (!a[2].StartsWith('^') || !VesselText.TryParseInt(a[2][1..], out var hid) || hid <= 0)
+                        {
+                            structuredRefusal = VesselStructuralRefusalKind.UnknownCarrier;
+                            return Refuse(out refusal, $"bad carrier suffix '{a[2]}'");
+                        }
+                        holdCarrier = hid;
+                    }
                     if (a[1].Contains(','))
                     {
                         if (m.KindCount == 1)
@@ -539,6 +585,7 @@ public static partial class VesselEdits
                             m.Cap.Add(cap);
                             m.InitialN.Add(totalInt);
                             m.InitialVec[idx] = vec;
+                            if (holdCarrier is int hc) m.Holds[idx] = hc;
                         };
                     }
                     if (m.KindCount >= 2)
@@ -549,7 +596,13 @@ public static partial class VesselEdits
                     if (VesselText.TryParseNonNegative(a[1], out var n))
                     {
                         if (n > cap) return Refuse(out refusal, $"count {n} outside capacity {cap}");
-                        return () => { m.Cap.Add(cap); m.InitialN.Add(n); };
+                        return () =>
+                        {
+                            var idx = m.Cap.Count;
+                            m.Cap.Add(cap);
+                            m.InitialN.Add(n);
+                            if (holdCarrier is int hc) m.Holds[idx] = hc;
+                        };
                     }
                 }
                 return Refuse(out refusal, "cell <cap> <n|v0,v1> | cell * | cell <m>.<lane> [[k0,...]] | cell ?");
@@ -711,8 +764,27 @@ public static partial class VesselEdits
             }
             case "socket":
             {
-                if (a.Length != 1 || !VesselText.TryParseEndpoint(a[0], out var ep, out refusal)) return refusal is null ? Refuse(out refusal, "socket <m>.<lane> | socket ?") : null;
-                return () => m.Sockets.Add(ep);
+                if (a.Length < 1 || !VesselText.TryParseEndpoint(a[0], out var ep, out refusal)) return refusal is null ? Refuse(out refusal, "socket <m>.<lane> | socket ? [?gate]...") : null;
+                var sgates = new List<VesselGate>();
+                for (var gi = 1; gi < a.Length; gi++)
+                {
+                    if (!a[gi].StartsWith('?') || !VesselText.TryParseGate(a[gi][1..], out var sg, out refusal))
+                    {
+                        structuredRefusal = VesselStructuralRefusalKind.InvalidViewGate;
+                        return Refuse(out refusal, $"bad view gate '{a[gi]}'");
+                    }
+                    if (CheckViewGateRef(m, sg.Ref) is { } why)
+                    {
+                        structuredRefusal = VesselStructuralRefusalKind.InvalidViewGate;
+                        return Refuse(out refusal, why);
+                    }
+                    sgates.Add(sg);
+                }
+                return () =>
+                {
+                    if (sgates.Count > 0) m.SocketGates[m.Sockets.Count] = sgates;
+                    m.Sockets.Add(ep);
+                };
             }
             case "plug":
                 return PlanPlug(m, a, allMachines, myIdx, out refusal, out structuredRefusal);
@@ -855,6 +927,8 @@ public static partial class VesselEdits
             st.L = Grow(st.L, m.Marks.Count, _ => VesselWords.AllMask);
             st.K = Grow(st.K, m.Sockets.Count, _ => VesselWords.AllMask);
             st.A = Grow(st.A, m.Joins.Count, _ => 1);
+            st.X = Grow(st.X, m.Recipes.Count, _ => 0);
+            st.Z = Grow(st.Z, m.Recipes.Count, _ => 0);
         }
         m.World?.Reresolve();
         if (st is not null)
@@ -867,6 +941,234 @@ public static partial class VesselEdits
                 m.RefreshMark(k);
             if (m.Marks.Count > prevMarks || m.Joins.Count > prevJoins)
                 m.RefreshJoins();
+        }
+    }
+    // ---- VESSEL-5 edits ----------------------------------------------------------
+
+    /// <summary>Classifies one edit's effect from its parsed shape alone (stateless; machine-free). Unknown verbs and
+    /// the empty edit are <see cref="VesselEditEffect.None"/>.</summary>
+    public static VesselEditEffect ClassifyEdit(string edit)
+    {
+        var t = (edit ?? "").Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (t.Length == 0)
+            return VesselEditEffect.None;
+        var op = t[0];
+        var a = t[1..];
+        var recipeTarget = a.Length > 0 && a[0].StartsWith('R');
+        var socketTarget = a.Length > 0 && a[0].StartsWith('K');
+        return op switch
+        {
+            "fill" => VesselEditEffect.Stock,
+            "cap" or "mark" or "res" or "goal" or "want" or "invert" or "negate" or "recipe" => VesselEditEffect.Law,
+            "spare" when recipeTarget => VesselEditEffect.Law,
+            "hold" => VesselEditEffect.Containment,
+            "cut" or "recruit" or "plug" => VesselEditEffect.Actuation,
+            "gate" or "ungate" when socketTarget => VesselEditEffect.View | VesselEditEffect.Wiring,
+            "socket" when a.Length > 1 => VesselEditEffect.View | VesselEditEffect.Wiring,
+            "cell" => CellEffect(a),
+            "mask" or "reverse" or "reorient" or "width" or "cost" or "ungate" or "gate" or "use" or "retarget"
+                or "add" or "spare" or "pin" or "landmark" or "agree" or "watch" or "socket" => VesselEditEffect.Wiring,
+            _ => VesselEditEffect.None
+        };
+    }
+
+    /// <summary>Classifies a <c>cell</c> edit's effects: exterior or pre-filled cells fabricate stock; a trailing
+    /// <c>^&lt;id&gt;</c> carrier suffix adds <see cref="VesselEditEffect.Containment"/>.</summary>
+    private static VesselEditEffect CellEffect(string[] a)
+    {
+        var eff = VesselEditEffect.Wiring;
+        if (a.Any(tok => tok.StartsWith('^')))
+            eff |= VesselEditEffect.Containment;
+        if (CellCreatesStock(a))
+            eff |= VesselEditEffect.Stock;
+        return eff;
+    }
+
+    /// <summary>True when a <c>cell</c> edit fabricates stock: an exterior cell, or a cell appended pre-filled.</summary>
+    private static bool CellCreatesStock(string[] a)
+    {
+        if (a.Length >= 1 && a[0] == "*")
+            return true;
+        if (a.Length >= 1 && a[0].Contains('.'))
+            return false;
+        for (var ti = 1; ti < a.Length; ti++)
+        {
+            var tok = a[ti];
+            if (tok.StartsWith('^'))
+                continue;
+            if (tok is "bag" or "fifo" or "lifo" or "B" or "F" or "L")
+                continue;
+            if (tok.StartsWith('['))
+            {
+                if (tok != "[]")
+                    return true;
+                continue;
+            }
+            if (tok.Contains(',') || tok.Contains('#'))
+            {
+                foreach (var part in tok.Split(',', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var numStr = part.Contains(':') ? part[(part.IndexOf(':') + 1)..] : part;
+                    if (!int.TryParse(numStr, out var v) || v != 0)
+                        return true;
+                }
+                continue;
+            }
+            if (!int.TryParse(tok, out var init) || init != 0)
+                return true;
+        }
+        return false;
+    }
+
+    private static bool RecipeIndex(VesselMachine m, string token, out int r) =>
+        (r = -1) == -1 && token.Length > 1 && token[0] == 'R' && VesselText.TryParseNonNegative(token[1..], out r) && r < m.Recipes.Count;
+
+    private static bool SocketIndex(VesselMachine m, string token, out int j) =>
+        (j = -1) == -1 && token.Length > 1 && token[0] == 'K' && VesselText.TryParseNonNegative(token[1..], out j) && j < m.Sockets.Count;
+
+    /// <summary>A view gate reads only the observer's own landmarks, goals, or previous-frame sockets.</summary>
+    private static string? CheckViewGateRef(VesselMachine m, VesselRef r) =>
+        r.Kind is VesselRefKind.Landmark or VesselRefKind.Goal or VesselRefKind.Socket
+            ? CheckRef(m, r)
+            : $"a view gate cannot read {r}";
+
+    /// <summary>Plans a VESSEL-5 edit. Returns true when the verb/target is V5 (with <paramref name="commit"/> null
+    /// when refused), false when the edit is not a V5 edit and planning should continue.</summary>
+    private static bool PlanV5(
+        VesselMachine m,
+        string op,
+        string[] a,
+        out string? refusal,
+        out VesselStructuralRefusalKind structuredRefusal,
+        out Action? commit)
+    {
+        refusal = null;
+        structuredRefusal = VesselStructuralRefusalKind.None;
+        commit = null;
+        var recipeTarget = a.Length > 0 && a[0].Length > 0 && a[0][0] == 'R';
+        var socketTarget = a.Length > 0 && a[0].Length > 0 && a[0][0] == 'K';
+
+        switch (op)
+        {
+            case "hold":
+            {
+                structuredRefusal = VesselStructuralRefusalKind.InvalidHold;
+                if (a.Length != 2 || !Cell(m, a[0], out var cell))
+                {
+                    refusal = "hold <cell> <carrierId>|-";
+                    return true;
+                }
+                if (a[1] == "-")
+                {
+                    structuredRefusal = VesselStructuralRefusalKind.None;
+                    commit = () => m.Holds.Remove(cell);
+                    return true;
+                }
+                if (m.Proxy.ContainsKey(cell) || m.Cap[cell] is null)
+                {
+                    refusal = $"cell {cell} is not an owned finite cell, so it cannot ride on a carrier";
+                    return true;
+                }
+                if (!VesselText.TryParseInt(a[1], out var id) || id <= 0)
+                {
+                    structuredRefusal = VesselStructuralRefusalKind.UnknownCarrier;
+                    refusal = $"bad carrier id '{a[1]}'";
+                    return true;
+                }
+                structuredRefusal = VesselStructuralRefusalKind.None;
+                commit = () => m.Holds[cell] = id;
+                return true;
+            }
+            case "recipe":
+            case "spare" when recipeTarget && a[0] == "R":
+            {
+                var spec = op == "recipe" ? a : a[1..];
+                if (!VesselText.TryParseRecipe(spec, spare: op == "spare", m.KindCount, out var recipe, out refusal))
+                {
+                    structuredRefusal = VesselStructuralRefusalKind.InvalidRecipe;
+                    return true;
+                }
+                commit = () => m.Recipes.Add(recipe!);
+                return true;
+            }
+            case "cut" or "recruit" or "ungate" when recipeTarget:
+            {
+                if (a.Length != 1 || !RecipeIndex(m, a[0], out var r))
+                {
+                    structuredRefusal = VesselStructuralRefusalKind.InvalidRecipe;
+                    refusal = $"{op} R<recipe>";
+                    return true;
+                }
+                commit = op switch
+                {
+                    "cut" => () => { var x = m.Recipes[r]; x.Active = false; x.Spare = false; x.Recruit = null; },
+                    "recruit" => () => m.Recipes[r].Active = true,
+                    _ => () => m.Recipes[r].Gates.Clear()
+                };
+                return true;
+            }
+            case "width" when recipeTarget:
+            {
+                if (a.Length != 2 || !RecipeIndex(m, a[0], out var r) || !VesselText.TryParseInt(a[1], out var w) || w < 1)
+                {
+                    structuredRefusal = VesselStructuralRefusalKind.InvalidRecipe;
+                    refusal = "width R<recipe> <width >= 1>";
+                    return true;
+                }
+                commit = () => m.Recipes[r].Width = w;
+                return true;
+            }
+            case "gate" when recipeTarget:
+            {
+                if (a.Length != 2 || !RecipeIndex(m, a[0], out var r))
+                {
+                    structuredRefusal = VesselStructuralRefusalKind.InvalidRecipe;
+                    refusal = "gate R<recipe> <ref>:<set>";
+                    return true;
+                }
+                var body = a[1].StartsWith('?') ? a[1][1..] : a[1];
+                if (!VesselText.TryParseGate(body, out var g, out refusal) || CheckRef(m, g.Ref) is not null)
+                {
+                    refusal ??= CheckRef(m, g.Ref);
+                    structuredRefusal = VesselStructuralRefusalKind.InvalidRecipe;
+                    return true;
+                }
+                commit = () => m.Recipes[r].Gates.Add(g);
+                return true;
+            }
+            case "gate" or "ungate" when socketTarget:
+            {
+                structuredRefusal = VesselStructuralRefusalKind.InvalidViewGate;
+                if (!SocketIndex(m, a[0], out var j) || a.Length != (op == "gate" ? 2 : 1))
+                {
+                    refusal = $"{op} K<socket>{(op == "gate" ? " <ref>:<set>" : "")}";
+                    return true;
+                }
+                if (op == "ungate")
+                {
+                    structuredRefusal = VesselStructuralRefusalKind.None;
+                    commit = () => m.SocketGates.Remove(j);
+                    return true;
+                }
+                var body = a[1].StartsWith('?') ? a[1][1..] : a[1];
+                if (!VesselText.TryParseGate(body, out var g, out refusal))
+                    return true;
+                if (CheckViewGateRef(m, g.Ref) is { } why)
+                {
+                    refusal = why;
+                    return true;
+                }
+                structuredRefusal = VesselStructuralRefusalKind.None;
+                commit = () =>
+                {
+                    if (!m.SocketGates.TryGetValue(j, out var list))
+                        m.SocketGates[j] = list = [];
+                    list.Add(g);
+                };
+                return true;
+            }
+            default:
+                return false;
         }
     }
 }

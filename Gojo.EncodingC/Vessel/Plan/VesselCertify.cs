@@ -54,47 +54,10 @@ public static class VesselCertify
     /// Probes in <see cref="VesselGoalCase.Probe"/> may still use Fiat edits to construct counterfactuals.</summary>
     public static bool IsFiatAction(string edit)
     {
-        var tokens = (edit ?? "").Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        if (tokens.Length == 0)
+        // The empty edit is refused as a path action; everything else is decided by Core's structured edit effect.
+        if (string.IsNullOrWhiteSpace(edit))
             return true;
-        var verb = tokens[0];
-        if (verb is "fill" or "cap" or "mark" or "res" or "goal" or "want" or "invert" or "negate")
-            return true;
-        if (verb == "cell")
-        {
-            // Forbid unbounded exterior source creation (`cell *`) as a Fiat action!
-            if (tokens.Length >= 2 && tokens[1] == "*")
-                return true;
-            // Proxy cell append (`cell <m>.<lane> [[k0,...]]`) carries no fiat stock.
-            if (tokens.Length >= 2 && tokens[1].Contains('.'))
-                return false;
-            // Adding a pre-filled cell (scalar init != 0, non-zero typed vector, or non-empty parcel list) fabricates stock by fiat!
-            for (var ti = 2; ti < tokens.Length; ti++)
-            {
-                var tok = tokens[ti];
-                if (tok is "bag" or "fifo" or "lifo" or "B" or "F" or "L")
-                    continue;
-                if (tok.StartsWith('['))
-                {
-                    if (tok != "[]")
-                        return true;
-                    continue;
-                }
-                if (tok.Contains(',') || tok.Contains('#'))
-                {
-                    foreach (var part in tok.Split(',', StringSplitOptions.RemoveEmptyEntries))
-                    {
-                        var numStr = part.Contains(':') ? part[(part.IndexOf(':') + 1)..] : part;
-                        if (!int.TryParse(numStr, out var v) || v != 0)
-                            return true;
-                    }
-                    continue;
-                }
-                if (!int.TryParse(tok, out var init) || init != 0)
-                    return true;
-            }
-        }
-        return false;
+        return (VesselEdits.ClassifyEdit(edit) & (VesselEditEffect.Stock | VesselEditEffect.Law | VesselEditEffect.Containment)) != 0;
     }
 
     internal static string FingerprintLiveStates(IReadOnlyList<VesselMachine> machines)
@@ -142,6 +105,41 @@ public static class VesselCertify
         VesselAssembly? assembly = null,
         IVesselReplayMeter? meter = null)
     {
+        var authoredCaseCount = goal.Cases.Count;
+        var arms = new Dictionary<(int Case, string Key), int>();
+        if (goal.Cases.Any(c => c.Clauses.Any(clause => clause is VesselReadingClause)))
+        {
+            var expanded = goal.Cases.ToList();
+            var shares = new Dictionary<(string Probe, string Inert), int>();
+            static string InertKey(VesselGoalCase c) => string.Join(',', c.InertMachines.Order());
+            for (var ci = 0; ci < authoredCaseCount; ci++)
+                shares.TryAdd((new Readings.VesselIntervention(expanded[ci].Probe).Key, InertKey(expanded[ci])), ci);
+            for (var ci = 0; ci < authoredCaseCount; ci++)
+            {
+                var original = expanded[ci];
+                foreach (var iv in original.Clauses.OfType<VesselReadingClause>().SelectMany(x => x.Reading.Interventions()))
+                {
+                    var armKey = (ci, iv.Key);
+                    if (iv.Edits.Count == 0 || arms.ContainsKey(armKey))
+                        continue;
+                    IReadOnlyList<VesselTimedEdit> probes = [.. original.Probe, .. iv.Edits];
+                    if (probes.Any(e => e.AtTick < 0 || e.AtTick > goal.Ticks
+                        || e.MachineIndex < 0 || e.MachineIndex >= machines.Count))
+                    {
+                        arms[armKey] = -1;
+                        continue;
+                    }
+                    var key = (new Readings.VesselIntervention(probes).Key, InertKey(original));
+                    if (!shares.TryGetValue(key, out var arm))
+                    {
+                        shares.Add(key, arm = expanded.Count);
+                        expanded.Add(new(probes, original.InertMachines, [new VesselReadingClause(new Readings.VesselAllOf([]))]));
+                    }
+                    arms[armKey] = arm;
+                }
+            }
+            goal = goal with { Cases = expanded };
+        }
         var safeTicks = goal.Ticks >= 0 ? goal.Ticks : 0;
         var baseRev = VesselProject.WorldRevisionOf(machines, safeTicks, []);
         var beforeText = VesselText.Write(machines, safeTicks);
@@ -302,6 +300,7 @@ public static class VesselCertify
         var pressures = new List<VesselPressureTrace?>(goal.Cases.Count);
         var caseTraces = new List<VesselProjectedTrace?>(goal.Cases.Count);
         var caseRevs = new List<uint>(goal.Cases.Count);
+        var savedCases = new List<(IReadOnlyList<VesselMachine> Machines, IReadOnlyList<VesselTimedEdit> Edits)?>(goal.Cases.Count);
         var anyHardRefusal = false;
         int? firstRefusedStep = null;
         var topRefusal = VesselTraceRefusalKind.None;
@@ -309,6 +308,7 @@ public static class VesselCertify
         for (var ci = 0; ci < goal.Cases.Count; ci++)
         {
             var gc = goal.Cases[ci];
+            var isAuthoredCase = ci < authoredCaseCount;
 
             // 1. Reject timed path actions on inert machines OR any path step undoing a probe-cut pipe on a counterfactual case.
             var inertSet = new HashSet<int>(gc.InertMachines);
@@ -331,13 +331,17 @@ public static class VesselCertify
 
             if (illegalTimedStep is int badStep)
             {
-                anyHardRefusal = true;
-                firstRefusedStep ??= badStep;
-                if (topRefusal == VesselTraceRefusalKind.None)
-                    topRefusal = VesselTraceRefusalKind.EditRefused;
+                if (isAuthoredCase)
+                {
+                    anyHardRefusal = true;
+                    firstRefusedStep ??= badStep;
+                    if (topRefusal == VesselTraceRefusalKind.None)
+                        topRefusal = VesselTraceRefusalKind.EditRefused;
+                }
                 pressures.Add(null);
                 caseTraces.Add(null);
                 caseRevs.Add(0);
+                savedCases.Add(null);
                 for (var ki = 0; ki < gc.Clauses.Count; ki++)
                 {
                     allTerms.Add(new VesselGoalTermDiff(
@@ -361,12 +365,16 @@ public static class VesselCertify
             }
             if (probeZeroFailed)
             {
-                anyHardRefusal = true;
-                if (topRefusal == VesselTraceRefusalKind.None)
-                    topRefusal = VesselTraceRefusalKind.EditRefused;
+                if (isAuthoredCase)
+                {
+                    anyHardRefusal = true;
+                    if (topRefusal == VesselTraceRefusalKind.None)
+                        topRefusal = VesselTraceRefusalKind.EditRefused;
+                }
                 pressures.Add(null);
                 caseTraces.Add(null);
                 caseRevs.Add(0);
+                savedCases.Add(null);
                 for (var ki = 0; ki < gc.Clauses.Count; ki++)
                     allTerms.Add(new VesselGoalTermDiff(ci, ki, VesselTermStatus.Refused, VesselWords.AllMask, 0, null, null, null, null));
                 continue;
@@ -412,13 +420,17 @@ public static class VesselCertify
                 }
                 if (caseBadStep is int bs)
                 {
-                    anyHardRefusal = true;
-                    firstRefusedStep ??= bs;
-                    if (topRefusal == VesselTraceRefusalKind.None)
-                        topRefusal = VesselTraceRefusalKind.EditRefused;
+                    if (isAuthoredCase)
+                    {
+                        anyHardRefusal = true;
+                        firstRefusedStep ??= bs;
+                        if (topRefusal == VesselTraceRefusalKind.None)
+                            topRefusal = VesselTraceRefusalKind.EditRefused;
+                    }
                     pressures.Add(null);
                     caseTraces.Add(null);
                     caseRevs.Add(0);
+                    savedCases.Add(null);
                     for (var ki = 0; ki < gc.Clauses.Count; ki++)
                         allTerms.Add(new VesselGoalTermDiff(ci, ki, VesselTermStatus.Refused, VesselWords.AllMask, path.Steps[bs].AtTick, null, null, null, null));
                     continue;
@@ -442,6 +454,7 @@ public static class VesselCertify
             }
             taggedCaseEdits.AddRange(timedUnsorted.OrderBy(t => t.Edit.AtTick));
             var caseEdits = taggedCaseEdits.Select(t => t.Edit).ToList();
+            savedCases.Add((caseMachines, caseEdits));
 
             // Build non-publishing projection covering Focus plus all Count/Word clauses.
             var projLanes = new List<VesselLaneRef>();
@@ -500,9 +513,12 @@ public static class VesselCertify
                 var focusTrace = VesselProject.Record(caseMachines, goal.Focus, goal.Ticks, caseEdits);
                 if (focusTrace.RefusalKind != VesselTraceRefusalKind.None)
                 {
-                    anyHardRefusal = true;
-                    if (topRefusal == VesselTraceRefusalKind.None)
-                        topRefusal = focusTrace.RefusalKind;
+                    if (isAuthoredCase)
+                    {
+                        anyHardRefusal = true;
+                        if (topRefusal == VesselTraceRefusalKind.None)
+                            topRefusal = focusTrace.RefusalKind;
+                    }
                     var st = focusTrace.RefusalKind == VesselTraceRefusalKind.AbsentRole
                         ? VesselTermStatus.AbsentRole
                         : VesselTermStatus.Refused;
@@ -514,14 +530,17 @@ public static class VesselCertify
 
             if (pressure.Refusal != VesselTraceRefusalKind.None)
             {
-                anyHardRefusal = true;
-                if (topRefusal == VesselTraceRefusalKind.None)
-                    topRefusal = pressure.Refusal;
-                if (firstRefusedStep is null && pressure.RefusedEditIndex is int ei && ei >= 0 && ei < taggedCaseEdits.Count)
+                if (isAuthoredCase)
                 {
-                    var te = taggedCaseEdits[ei];
-                    if (te.IsPath)
-                        firstRefusedStep = te.OriginalIndex;
+                    anyHardRefusal = true;
+                    if (topRefusal == VesselTraceRefusalKind.None)
+                        topRefusal = pressure.Refusal;
+                    if (firstRefusedStep is null && pressure.RefusedEditIndex is int ei && ei >= 0 && ei < taggedCaseEdits.Count)
+                    {
+                        var te = taggedCaseEdits[ei];
+                        if (te.IsPath)
+                            firstRefusedStep = te.OriginalIndex;
+                    }
                 }
                 for (var ki = 0; ki < gc.Clauses.Count; ki++)
                 {
@@ -534,9 +553,12 @@ public static class VesselCertify
             if (pressure.WorldRefusalCount > 0 || trace.WorldRefusals.Count > 0
                 || pressure.StructuralRefusals.Count > 0 || pressure.QuantumWorkCapped)
             {
-                anyHardRefusal = true;
-                if (topRefusal == VesselTraceRefusalKind.None)
-                    topRefusal = VesselTraceRefusalKind.StitchRefused;
+                if (isAuthoredCase)
+                {
+                    anyHardRefusal = true;
+                    if (topRefusal == VesselTraceRefusalKind.None)
+                        topRefusal = VesselTraceRefusalKind.StitchRefused;
+                }
                 var firstRefTick = pressure.Events
                     .Where(e => e.Kind is VesselPressureKind.SkippedContested or VesselPressureKind.SkippedDangling)
                     .Select(e => (int?)e.Tick)
@@ -585,6 +607,44 @@ public static class VesselCertify
             caseRevs.Add(0);
             for (var ki = 0; ki < goal.Cases[remCi].Clauses.Count; ki++)
                 allTerms.Add(new VesselGoalTermDiff(remCi, ki, VesselTermStatus.Unobserved, VesselWords.AllMask, null, null, null, null, null));
+        }
+
+        // Resolve any multi-intervention VesselReadingClause terms across deduplicated arms in this single certificate
+        if (arms.Count > 0)
+        {
+            allTerms.RemoveAll(t => t.CaseIndex >= authoredCaseCount);
+            for (var i = 0; i < allTerms.Count; i++)
+            {
+                var term = allTerms[i];
+                var ci = term.CaseIndex;
+                if (term.Status == VesselTermStatus.Refused || pressures[ci] is not { } factualTrace
+                    || goal.Cases[ci].Clauses[term.ClauseIndex] is not VesselReadingClause rc
+                    || !rc.Reading.Interventions().Any(iv => iv.Edits.Count > 0))
+                    continue;
+                var fSaved = ci < savedCases.Count ? savedCases[ci] : null;
+                var fMachines = fSaved?.Machines ?? machines;
+                var fEdits = fSaved?.Edits ?? [];
+                var dict = new Dictionary<string, Readings.VesselCaseObservation>
+                {
+                    [Readings.VesselIntervention.Factual.Key] = Readings.VesselReadings.ObservationOf(fMachines, goal.Ticks, fEdits, factualTrace)
+                };
+                foreach (var iv in rc.Reading.Interventions())
+                {
+                    if (iv.Edits.Count == 0 || dict.ContainsKey(iv.Key))
+                        continue;
+                    var arm = arms.GetValueOrDefault((ci, iv.Key), -1);
+                    var armTrace = arm >= 0 && arm < pressures.Count ? pressures[arm] : null;
+                    var aSaved = arm >= 0 && arm < savedCases.Count ? savedCases[arm] : null;
+                    var aMachines = aSaved?.Machines ?? machines;
+                    var aEdits = aSaved?.Edits ?? [];
+                    dict[iv.Key] = Readings.VesselReadings.ObservationOf(aMachines, goal.Ticks, aEdits, armTrace, meterExhausted);
+                }
+                var r = rc.Reading.Evaluate(new Readings.VesselReadingContext(dict));
+                allTerms[i] = ReadingResultToTerm(ci, term.ClauseIndex, r);
+            }
+            pressures.RemoveRange(authoredCaseCount, pressures.Count - authoredCaseCount);
+            caseTraces.RemoveRange(authoredCaseCount, caseTraces.Count - authoredCaseCount);
+            caseRevs.RemoveRange(authoredCaseCount, caseRevs.Count - authoredCaseCount);
         }
 
         var met = 0;
@@ -636,6 +696,43 @@ public static class VesselCertify
         return false;
     }
 
+    private static VesselGoalTermDiff ReadingResultToTerm(int caseIdx, int clauseIdx, Readings.VesselReadingResult r)
+    {
+        var status = r.Truth switch
+        {
+            Readings.VesselTruth.Met => VesselTermStatus.Met,
+            Readings.VesselTruth.Unmet => VesselTermStatus.Unmet,
+            _ => r.Cause switch
+            {
+                Readings.VesselUnknownCause.OpenSlot => VesselTermStatus.Open,
+                Readings.VesselUnknownCause.AbsentRole => VesselTermStatus.AbsentRole,
+                Readings.VesselUnknownCause.Refused => VesselTermStatus.Refused,
+                _ => VesselTermStatus.Unobserved
+            }
+        };
+        return new VesselGoalTermDiff(
+            caseIdx, clauseIdx, status,
+            status == VesselTermStatus.Met ? AtMask : VesselWords.AllMask,
+            r.WitnessTick, null, null, null, null);
+    }
+
+    /// <summary>Evaluates an M4A/M4B reading as a goal term on this case's own certified replay (no second executor).
+    /// Multi-intervention readings are evaluated in the post-loop arm merge above.</summary>
+    private static VesselGoalTermDiff EvaluateReading(
+        int caseIdx,
+        int clauseIdx,
+        VesselReadingClause rc,
+        IReadOnlyList<VesselMachine> caseMachines,
+        IReadOnlyList<VesselTimedEdit> caseEdits,
+        int ticks,
+        VesselPressureTrace pressure)
+    {
+        if (rc.Reading.Interventions().Any(i => i.Edits.Count > 0))
+            return new VesselGoalTermDiff(caseIdx, clauseIdx, VesselTermStatus.Unobserved, VesselWords.AllMask, null, null, null, null, null);
+        var ctx = Readings.VesselReadings.ContextOf(caseMachines, ticks, caseEdits, pressure);
+        return ReadingResultToTerm(caseIdx, clauseIdx, rc.Reading.Evaluate(ctx));
+    }
+
     private static VesselGoalTermDiff EvaluateClause(
         int caseIdx,
         int clauseIdx,
@@ -670,6 +767,9 @@ public static class VesselCertify
 
             case VesselOrderClause oc:
                 return EvaluateOrder(caseIdx, clauseIdx, oc, caseMachines, ticks, pressure, knownSeedIds);
+
+            case VesselReadingClause rc:
+                return EvaluateReading(caseIdx, clauseIdx, rc, caseMachines, caseEdits, ticks, pressure);
 
             case VesselPhaseGoalClause pc:
             {
@@ -1500,5 +1600,92 @@ public static class VesselCertify
         if (wMin > cMax) return VesselWords.Bit(VesselWords.After);
         if (wMax < cMin) return VesselWords.Bit(VesselWords.Before);
         return VesselWords.AllMask;
+    }
+}
+
+/// <summary>Kind of one step of a start-to-end event path.</summary>
+public enum VesselEventStepKind
+{
+    /// <summary>A path edit (an actuation the plan chose) applied before the tick.</summary>
+    Action,
+    /// <summary>A tracked carrier crossed a pipe, taking its holds with it.</summary>
+    Carried,
+    /// <summary>A tracked non-carrier individual crossed a pipe.</summary>
+    Moved,
+    /// <summary>A local recipe fired (<c>A</c> = recipe, <c>B</c> = batches).</summary>
+    Transformed,
+    /// <summary>A local recipe was held (<c>A</c> = recipe, <c>B</c> = <see cref="VesselRecipePressureKind"/>).</summary>
+    RecipeHeld,
+    /// <summary>A socket view closed (<c>A</c> = socket, <c>B</c> = gate index).</summary>
+    Occluded,
+    /// <summary>A carrier waited at a containment guard (<c>A</c> = parcel, <c>B</c> = <see cref="VesselIdPressureKind"/>).</summary>
+    CarrierHeld
+}
+
+/// <summary>One witnessed step: kind, tick, machine and two integer loci whose meaning the kind fixes.</summary>
+public readonly record struct VesselEventStep(int Tick, VesselEventStepKind Kind, int Machine, int A, int B);
+
+/// <summary>A start-to-end event path: the ordered, integer-only story of one certified replay (case 0 of its goal).
+/// Pure projection of the certificate's recorded trace: it never runs anything and never infers from text.</summary>
+public sealed record VesselEventPath(VesselGoalVerdict Verdict, IReadOnlyList<VesselEventStep> Steps)
+{
+    public static VesselEventPath FromCertificate(VesselPathCertificate cert, int caseIndex = 0)
+    {
+        var steps = new List<VesselEventStep>();
+        for (var i = 0; i < cert.Path.Steps.Count; i++)
+            steps.Add(new VesselEventStep(cert.Path.Steps[i].AtTick, VesselEventStepKind.Action, cert.Path.Steps[i].MachineIndex, i, 0));
+        if (caseIndex < cert.Pressures.Count && cert.Pressures[caseIndex] is { } tr)
+        {
+            var carriers = new HashSet<int>();
+            foreach (var snap in tr.Snapshots)
+                foreach (var topo in snap.Topology)
+                    foreach (var id in topo.Holds.Values)
+                        carriers.Add(id);
+            foreach (var u in tr.UnitTransfers)
+                if (u.SrcParcelId > 0)
+                    steps.Add(new VesselEventStep(u.Tick, carriers.Contains(u.SrcParcelId) ? VesselEventStepKind.Carried : VesselEventStepKind.Moved,
+                        u.DstOwnerMachine, u.SrcParcelId, u.DstOwnerCell));
+            foreach (var f in tr.RecipeFirings)
+                steps.Add(new VesselEventStep(f.Tick, VesselEventStepKind.Transformed, f.Machine, f.Recipe, f.Batches));
+            foreach (var d in tr.RecipeDetails)
+                if (d.Kind is not (VesselRecipePressureKind.SpareInactive or VesselRecipePressureKind.GateClosed))
+                    steps.Add(new VesselEventStep(d.Tick, VesselEventStepKind.RecipeHeld, d.Machine, d.Recipe, (int)d.Kind));
+            var prevOccluded = new HashSet<(int, int)>();
+            foreach (var g in tr.ViewDetails.GroupBy(v => v.Tick).OrderBy(g => g.Key))
+            {
+                var now = new HashSet<(int, int)>();
+                foreach (var v in g)
+                {
+                    now.Add((v.ObserverMachine, v.Socket));
+                    if (!prevOccluded.Contains((v.ObserverMachine, v.Socket)))
+                        steps.Add(new VesselEventStep(v.Tick, VesselEventStepKind.Occluded, v.ObserverMachine, v.Socket, v.GateIndex));
+                }
+                prevOccluded = now;
+            }
+            foreach (var d in tr.IdentityDetails)
+                if (d.Kind is VesselIdPressureKind.HoldInMotion or VesselIdPressureKind.ContainmentDepth or VesselIdPressureKind.CarrierErasureHeld
+                    && d.BlockingParcelId is int pid)
+                    steps.Add(new VesselEventStep(d.Tick, VesselEventStepKind.CarrierHeld, d.Machine, pid, (int)d.Kind));
+        }
+        var ordered = steps
+            .OrderBy(s => s.Tick)
+            .ThenBy(s => s.Kind == VesselEventStepKind.Action ? 0 : 1)
+            .ThenBy(s => (int)s.Kind)
+            .ThenBy(s => s.Machine)
+            .ThenBy(s => s.A)
+            .ThenBy(s => s.B)
+            .ToList();
+        return new VesselEventPath(cert.Verdict, ordered);
+    }
+
+    /// <summary>True iff the path contains a step of each given kind, in the given order (strictly later ticks or same tick
+    /// later in canonical order).</summary>
+    public bool HasSequence(params VesselEventStepKind[] kinds)
+    {
+        var i = 0;
+        foreach (var s in Steps)
+            if (i < kinds.Length && s.Kind == kinds[i])
+                i++;
+        return i == kinds.Length;
     }
 }

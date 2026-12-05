@@ -33,10 +33,16 @@ public enum VesselSkeletonFlags : uint
     /// <summary>A bound read-only word socket.</summary>
     SignalSocket = 1u << 11,
     /// <summary>An unbound formal proxy or socket.</summary>
-    OpenSlot = 1u << 12
+    OpenSlot = 1u << 12,
+    /// <summary>V5: a finite cell rides on a tracked carrier (a movable interior).</summary>
+    RideAlongCarrier = 1u << 13,
+    /// <summary>V5: a socket whose view is gated by the observer's own words (it can be screened).</summary>
+    ViewGate = 1u << 14,
+    /// <summary>V5: an atomic local recipe (a conversion, not a transfer).</summary>
+    LocalRecipe = 1u << 15
 }
 
-/// <summary>Index-free observable event kinds used for ordered motifs (at most 8, so pairs fit one 64-bit mask).</summary>
+/// <summary>Index-free observable event kinds used for ordered motifs (11 kinds, so ordered pairs fit one 128-bit mask).</summary>
 public enum VesselSkeletonEvent : byte
 {
     Entry = 0,
@@ -46,7 +52,13 @@ public enum VesselSkeletonEvent : byte
     GateClosed = 4,
     ThresholdCrossed = 5,
     Filled = 6,
-    IdentityErased = 7
+    IdentityErased = 7,
+    /// <summary>V5: a carrier crossed a pipe, carrying its holds along.</summary>
+    Carried = 8,
+    /// <summary>V5: a socket's view closed (onset of occlusion).</summary>
+    Occluded = 9,
+    /// <summary>V5: a local recipe fired.</summary>
+    Transformed = 10
 }
 
 /// <summary>One observed onset: event kind at a tick at an index-bearing locus (the locus is used only to stutter-collapse
@@ -54,12 +66,14 @@ public enum VesselSkeletonEvent : byte
 public readonly record struct VesselSkeletonOnset(int Tick, VesselSkeletonEvent Kind, int LocusA, int LocusB);
 
 /// <summary>Deterministic, English-free, relabel-invariant structural signature: static skeleton flags plus the set of
-/// ordered bounded-gap motifs <c>(A ≺ B within lag)</c> as a 64-bit mask (bit <c>8*A + B</c>).</summary>
-public readonly record struct VesselSkeletonSignature(VesselSkeletonFlags Flags, ulong Motifs, int Lag, bool Observed)
+/// ordered bounded-gap motifs <c>(A ≺ B within lag)</c> as a 128-bit mask (bit <c>EventCount*A + B</c>).</summary>
+public readonly record struct VesselSkeletonSignature(VesselSkeletonFlags Flags, UInt128 Motifs, int Lag, bool Observed)
 {
-    public static int Bit(VesselSkeletonEvent a, VesselSkeletonEvent b) => ((int)a << 3) | (int)b;
+    public const int EventCount = 11;
 
-    public static ulong Motif(VesselSkeletonEvent a, VesselSkeletonEvent b) => 1UL << Bit(a, b);
+    public static int Bit(VesselSkeletonEvent a, VesselSkeletonEvent b) => (int)a * EventCount + (int)b;
+
+    public static UInt128 Motif(VesselSkeletonEvent a, VesselSkeletonEvent b) => UInt128.One << Bit(a, b);
 
     public bool HasMotif(VesselSkeletonEvent a, VesselSkeletonEvent b) => (Motifs & Motif(a, b)) != 0;
 
@@ -73,7 +87,7 @@ public readonly record struct VesselSkeletonSignature(VesselSkeletonFlags Flags,
 /// and the characteristic first/last observable events used to chain sequential compositions.</summary>
 public readonly record struct VesselReadingProjection(
     VesselSkeletonFlags RequiredFlags,
-    ulong MotifHints,
+    UInt128 MotifHints,
     VesselSkeletonEvent? FirstEvent,
     VesselSkeletonEvent? LastEvent);
 
@@ -104,12 +118,13 @@ public static class VesselSkeleton
     {
         var result = new int[snapshots.Count][];
         for (var t = 0; t < snapshots.Count; t++)
-            result[t] = ComponentOfTopology(snapshots[t].Topology);
+            result[t] = ComponentOfSnapshot(snapshots[t]);
         return result;
     }
 
-    private static int[] ComponentOfTopology(IReadOnlyList<VesselMachineTopology> topos)
+    private static int[] ComponentOfSnapshot(VesselTickSnapshot snap)
     {
+        var topos = snap.Topology;
         var n = topos.Count;
         var adj = new List<int>[n];
         for (var i = 0; i < n; i++) adj[i] = [];
@@ -125,6 +140,11 @@ public static class VesselSkeleton
             {
                 if (!ep.Formal && ep.Peer >= 0 && ep.Peer < n && ep.Peer != mi)
                 { adj[mi].Add(ep.Peer); adj[ep.Peer].Add(mi); }
+            }
+            foreach (var carrierId in topo.Holds.Values)
+            {
+                if (VesselContainment.ParcelHost(snap, carrierId) is { } host && host.Machine >= 0 && host.Machine < n && host.Machine != mi)
+                { adj[mi].Add(host.Machine); adj[host.Machine].Add(mi); }
             }
         }
         var comp = new int[n];
@@ -212,6 +232,9 @@ public static class VesselSkeleton
             f |= VesselSkeletonFlags.ThresholdGauge;
         if (m.Sockets.Any(s => !s.Formal)) f |= VesselSkeletonFlags.SignalSocket;
         if (m.Sockets.Any(s => s.Formal) || m.Proxy.Values.Any(e => e.Formal)) f |= VesselSkeletonFlags.OpenSlot;
+        if (m.Holds.Count > 0) f |= VesselSkeletonFlags.RideAlongCarrier;
+        if (m.SocketGates.Count > 0) f |= VesselSkeletonFlags.ViewGate;
+        if (m.Recipes.Count > 0) f |= VesselSkeletonFlags.LocalRecipe;
 
         foreach (var p in live)
         {
@@ -291,6 +314,15 @@ public static class VesselSkeleton
             foreach (var e in obs.Events)
                 if (e.Tick == t && e.Kind == VesselPressureKind.GateClosed && e.Pipe is int gp)
                     now.Add((VesselSkeletonEvent.GateClosed, e.Machine, gp));
+            foreach (var u in obs.UnitTransfers)
+                if (u.Tick == t && u.SrcParcelId > 0 && IsCarrier(snaps[t - 1], u.SrcParcelId))
+                    now.Add((VesselSkeletonEvent.Carried, u.DstOwnerMachine, u.SrcParcelId));
+            foreach (var v in obs.ViewDetails)
+                if (v.Tick == t)
+                    now.Add((VesselSkeletonEvent.Occluded, v.ObserverMachine, v.Socket));
+            foreach (var f in obs.RecipeFirings)
+                if (f.Tick == t)
+                    now.Add((VesselSkeletonEvent.Transformed, f.Machine, f.Recipe));
             for (var mi = 0; mi < snaps[t].States.Count; mi++)
             {
                 var lNow = snaps[t].States[mi].L;
@@ -316,6 +348,15 @@ public static class VesselSkeleton
         return onsets;
     }
 
+    private static bool IsCarrier(VesselTickSnapshot snap, int parcelId)
+    {
+        foreach (var topo in snap.Topology)
+            foreach (var id in topo.Holds.Values)
+                if (id == parcelId)
+                    return true;
+        return false;
+    }
+
     private static bool IsFiniteOwner(VesselTickSnapshot snap, int m, int c) =>
         m >= 0 && m < snap.Topology.Count && c >= 0 && c < snap.Topology[m].Cap.Count && snap.Topology[m].Cap[c] is not null;
 
@@ -323,13 +364,13 @@ public static class VesselSkeleton
     /// <paramref name="componentOfMachine"/> is null): <c>A ≺ B</c> iff some onset of A at <c>ta</c> and some onset
     /// of B at <c>tb</c> in the same component satisfy <c>ta &lt; tb &lt;= ta + lag</c>. Unrelated disconnected
     /// machines never generate false cross-machine motifs.</summary>
-    public static ulong MotifsOf(IEnumerable<VesselSkeletonOnset> onsets, int lag, IReadOnlyList<int>? componentOfMachine = null)
+    public static UInt128 MotifsOf(IEnumerable<VesselSkeletonOnset> onsets, int lag, IReadOnlyList<int>? componentOfMachine = null)
     {
         int GroupOf(int machine) => componentOfMachine is not null && machine >= 0 && machine < componentOfMachine.Count
             ? componentOfMachine[machine]
             : machine;
         var list = onsets.OrderBy(o => o.Tick).ToList();
-        ulong mask = 0;
+        UInt128 mask = 0;
         for (var i = 0; i < list.Count; i++)
         {
             var gi = GroupOf(list[i].LocusA);
@@ -348,7 +389,7 @@ public static class VesselSkeleton
         return mask;
     }
 
-    private static ulong MotifsOfByTick(IEnumerable<VesselSkeletonOnset> onsets, int lag, int[][] compByTick)
+    private static UInt128 MotifsOfByTick(IEnumerable<VesselSkeletonOnset> onsets, int lag, int[][] compByTick)
     {
         bool SameComp(int tick, int ma, int mb)
         {
@@ -358,7 +399,7 @@ public static class VesselSkeleton
             return ma >= 0 && ma < c.Length && mb >= 0 && mb < c.Length && c[ma] == c[mb];
         }
         var list = onsets.OrderBy(o => o.Tick).ToList();
-        ulong mask = 0;
+        UInt128 mask = 0;
         for (var i = 0; i < list.Count; i++)
         {
             for (var j = i + 1; j < list.Count; j++)
@@ -430,7 +471,7 @@ public static class VesselSkeleton
         var u = Union(a, b);
         var hint = a.LastEvent is VesselSkeletonEvent x && b.FirstEvent is VesselSkeletonEvent y
             ? VesselSkeletonSignature.Motif(x, y)
-            : 0UL;
+            : UInt128.Zero;
         return u with { MotifHints = u.MotifHints | hint, FirstEvent = a.FirstEvent ?? b.FirstEvent, LastEvent = b.LastEvent ?? a.LastEvent };
     }
 
@@ -443,6 +484,10 @@ public static class VesselSkeleton
         VesselFull => new(VesselSkeletonFlags.None, 0, VesselSkeletonEvent.Filled, VesselSkeletonEvent.Filled),
         VesselTrackedIn => new(VesselSkeletonFlags.OrderedIndividuals, 0, VesselSkeletonEvent.Entry, VesselSkeletonEvent.Entry),
         VesselSocketWordIn or VesselSocketUnread => new(VesselSkeletonFlags.SignalSocket, 0, null, null),
+        VesselInRegion or VesselRegionParcelCount or VesselRegionEveryParcelHasKind => Empty,
+        VesselViewOccluded => new(VesselSkeletonFlags.ViewGate, 0, VesselSkeletonEvent.Occluded, VesselSkeletonEvent.Occluded),
+        VesselRecipeFired => new(VesselSkeletonFlags.LocalRecipe, 0, VesselSkeletonEvent.Transformed, VesselSkeletonEvent.Transformed),
+        VesselRecipeBlocked => new(VesselSkeletonFlags.LocalRecipe, 0, null, null),
         _ => Empty
     };
 }

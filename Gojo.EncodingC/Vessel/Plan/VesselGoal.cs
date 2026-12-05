@@ -88,6 +88,10 @@ public sealed record VesselOrderClause(
     bool ExactSequence = true,
     IReadOnlyList<int>? SeedParts = null) : VesselGoalClause;
 
+/// <summary>An M4A/M4B reading used as a goal term, evaluated on the same certified replay as every other clause
+/// of its case. The reading must name only the factual case (its interventions carry no probe edits).</summary>
+public sealed record VesselReadingClause(Readings.VesselReading Reading) : VesselGoalClause;
+
 /// <summary>Wraps Core <see cref="VesselPhase.Check"/> directly.</summary>
 public sealed record VesselPhaseGoalClause(
     VesselProjection Projection,

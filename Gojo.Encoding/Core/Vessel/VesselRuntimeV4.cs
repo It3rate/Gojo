@@ -14,7 +14,18 @@ public sealed partial class VesselMachine
         && InitialParcels.Count == 0
         && ProxyKindMaps.Count == 0
         && Pipes.All(p => p.KindMask is null || p.KindMask == AllKindsMask)
-        && Marks.All(mk => mk.AtomKind is null && mk.ThresholdKind is null);
+        && Marks.All(mk => mk.AtomKind is null && mk.ThresholdKind is null)
+        && !UsesV5;
+
+    /// <summary>True when this machine declares any VESSEL-5 feature (holds, view gates, recipes,
+    /// membership landmarks, or recipe atoms); such machines are written as <c>V 5</c>.</summary>
+    public bool UsesV5 =>
+        Holds.Count > 0
+        || SocketGates.Count > 0
+        || Recipes.Count > 0
+        || Marks.Any(mk => mk.Kind == VesselMarkKind.InRegion || IsRecipeAtom(mk.Atom) || IsRecipeAtom(mk.MarkAtom));
+
+    internal static bool IsRecipeAtom(string? atom) => atom is { Length: >= 2 } && atom[0] is 'x' or 'z';
 
     public VesselCellDiscipline GetDiscipline(int cellIdx) =>
         CellDisciplines.TryGetValue(cellIdx, out var d) ? d : VesselCellDiscipline.Bag;
@@ -183,6 +194,8 @@ public sealed partial class VesselMachine
                 issues.Add(new VesselStructuralRefusal(machineIndex, pk, VesselStructuralRefusalKind.UnsupportedTypedCost, p.Cost, 1));
         }
 
+        ValidateV5(machineIndex, issues);
+
         for (var mkIdx = 0; mkIdx < Marks.Count; mkIdx++)
         {
             var mk = Marks[mkIdx];
@@ -193,6 +206,139 @@ public sealed partial class VesselMachine
         }
 
         return issues;
+    }
+
+    private bool RefInRange(VesselRef r) => r.Kind switch
+    {
+        VesselRefKind.Landmark => r.Index >= 0 && r.Index < Marks.Count,
+        VesselRefKind.Goal => r.Index >= 0 && r.Index < Goals.Count,
+        VesselRefKind.Socket => r.Index >= 0 && r.Index < Sockets.Count,
+        _ => false
+    };
+
+    /// <summary>Machine-local V5 structure checks: hold cells, view-gate references, recipe terms, membership landmarks.</summary>
+    private void ValidateV5(int? machineIndex, List<VesselStructuralRefusal> issues)
+    {
+        foreach (var (ci, id) in Holds)
+        {
+            if (ci < 0 || ci >= Cap.Count || Proxy.ContainsKey(ci) || Cap[ci] is null)
+                issues.Add(new VesselStructuralRefusal(machineIndex, ci, VesselStructuralRefusalKind.InvalidHold, id));
+            else if (id <= 0)
+                issues.Add(new VesselStructuralRefusal(machineIndex, ci, VesselStructuralRefusalKind.UnknownCarrier, id));
+        }
+
+        foreach (var (sj, gates) in SocketGates)
+        {
+            if (sj < 0 || sj >= Sockets.Count || gates.Count == 0)
+            {
+                issues.Add(new VesselStructuralRefusal(machineIndex, sj, VesselStructuralRefusalKind.InvalidViewGate));
+                continue;
+            }
+            for (var gi = 0; gi < gates.Count; gi++)
+                if (!RefInRange(gates[gi].Ref))
+                    issues.Add(new VesselStructuralRefusal(machineIndex, sj, VesselStructuralRefusalKind.InvalidViewGate, gi));
+        }
+
+        for (var ri = 0; ri < Recipes.Count; ri++)
+        {
+            var r = Recipes[ri];
+            if (r.Inputs.Count == 0 || r.Inputs.Count > VesselLimits.MaxRecipeTerms || r.Outputs.Count > VesselLimits.MaxRecipeTerms || r.Width < 1)
+            {
+                issues.Add(new VesselStructuralRefusal(machineIndex, ri, VesselStructuralRefusalKind.InvalidRecipe, r.Inputs.Count, r.Outputs.Count));
+                continue;
+            }
+            VesselStructuralRefusalKind? bad = null;
+            foreach (var term in r.Inputs.Concat(r.Outputs))
+            {
+                if (term.Cell < 0 || term.Cell >= Cap.Count || term.Count < 1 || term.Kind < 0 || term.Kind >= KindCount)
+                    bad ??= VesselStructuralRefusalKind.InvalidRecipe;
+                else if (Proxy.ContainsKey(term.Cell))
+                    bad ??= VesselStructuralRefusalKind.RecipeOnProxy;
+                else if (Cap[term.Cell] is null)
+                    bad ??= VesselStructuralRefusalKind.RecipeExteriorRefused;
+                else if (GetDiscipline(term.Cell) != VesselCellDiscipline.Bag)
+                    bad ??= VesselStructuralRefusalKind.RecipeOnOrdered;
+            }
+            if (bad is null && r.Gates.Concat(r.Recruit ?? []).Any(g => !RefInRange(g.Ref)))
+                bad = VesselStructuralRefusalKind.InvalidRecipe;
+            if (bad is { } b)
+                issues.Add(new VesselStructuralRefusal(machineIndex, ri, b));
+        }
+
+        for (var k = 0; k < Marks.Count; k++)
+        {
+            var mk = Marks[k];
+            if (mk.Kind == VesselMarkKind.InRegion
+                && (mk.PathCell is not int a || a < 0 || a >= Cap.Count || mk.RegionCell is not int b || b < 0 || b >= Cap.Count))
+                issues.Add(new VesselStructuralRefusal(machineIndex, k, VesselStructuralRefusalKind.Structural));
+            foreach (var atom in new[] { mk.Atom, mk.MarkAtom })
+            {
+                if (IsRecipeAtom(atom) && (!VesselText.TryParseNonNegative(atom![1..], out var ri) || ri >= Recipes.Count))
+                    issues.Add(new VesselStructuralRefusal(machineIndex, k, VesselStructuralRefusalKind.InvalidRecipe));
+            }
+        }
+    }
+
+    /// <summary>Where every live positive parcel sits: live state when running, initial lists otherwise.</summary>
+    internal static Dictionary<int, (int Mi, int Ci)> ParcelPositions(IReadOnlyList<VesselMachine> machines)
+    {
+        var pos = new Dictionary<int, (int, int)>();
+        for (var mi = 0; mi < machines.Count; mi++)
+        {
+            var m = machines[mi];
+            if (m.State?.Parcels is { } live)
+            {
+                for (var ci = 0; ci < live.Length; ci++)
+                    foreach (var p in live[ci])
+                        if (p.Id > 0) pos.TryAdd(p.Id, (mi, ci));
+            }
+            else
+            {
+                foreach (var (ci, list) in m.InitialParcels)
+                    foreach (var p in list)
+                        if (p.Id > 0) pos.TryAdd(p.Id, (mi, ci));
+            }
+        }
+        return pos;
+    }
+
+    /// <summary>World-wide V5 containment checks: every carrier is a live tracked parcel, the hold forest is acyclic,
+    /// and no hold is nested deeper than <see cref="VesselLimits.MaxCarrierDepth"/>.</summary>
+    internal static void ValidateContainment(IReadOnlyList<VesselMachine> machines, List<VesselStructuralRefusal> issues)
+    {
+        if (machines.All(m => m.Holds.Count == 0))
+            return;
+        var pos = ParcelPositions(machines);
+        for (var mi = 0; mi < machines.Count; mi++)
+        {
+            foreach (var (ci, id) in machines[mi].Holds)
+            {
+                if (id <= 0) continue;
+                if (!pos.ContainsKey(id))
+                {
+                    issues.Add(new VesselStructuralRefusal(mi, ci, VesselStructuralRefusalKind.UnknownCarrier, id));
+                    continue;
+                }
+                var seen = new HashSet<(int, int)> { (mi, ci) };
+                var cur = (Mi: mi, Ci: ci);
+                var depth = 0;
+                while (cur.Mi >= 0 && cur.Mi < machines.Count && machines[cur.Mi].Holds.TryGetValue(cur.Ci, out var carrier))
+                {
+                    depth++;
+                    if (!pos.TryGetValue(carrier, out var host))
+                        break;
+                    if (!seen.Add(host))
+                    {
+                        issues.Add(new VesselStructuralRefusal(mi, ci, VesselStructuralRefusalKind.CarrierCycle, id));
+                        depth = -1;
+                        break;
+                    }
+                    cur = host;
+                }
+                if (depth > VesselLimits.MaxCarrierDepth)
+                    issues.Add(new VesselStructuralRefusal(mi, ci, VesselStructuralRefusalKind.ContainmentDepth, depth, VesselLimits.MaxCarrierDepth));
+            }
+        }
     }
 
     /// <summary>Validates world-wide positive ParcelId uniqueness, proxy kind-map compatibility, and ordered-cell Cost==1 across all machines.</summary>
@@ -238,6 +384,7 @@ public sealed partial class VesselMachine
             }
         }
 
+        ValidateContainment(machines, issues);
         return issues;
     }
 
@@ -399,10 +546,107 @@ public sealed partial class VesselWorld
         return ok >= 0 && ok < ownerVec.Length ? ownerVec[ok] : null;
     }
 
+    // ---- V5 ride-along holds, recipes ------------------------------------------
+
+    /// <summary>Hold owner cell (global) -> carrier parcel ID it rides on.</summary>
+    private readonly Dictionary<int, int> _holdCarrier = [];
+    /// <summary>Carrier parcel ID -> its hold owner cells (global).</summary>
+    private readonly Dictionary<int, List<int>> _carrierHolds = [];
+    /// <summary>Per-machine recipe rotor (V5).</summary>
+    private int[] _rrot = [];
+    /// <summary>Machines whose recipes never run (quarantined by a structural refusal).</summary>
+    private readonly HashSet<int> _recipeQuarantine = [];
+
+    private void ResolveHolds()
+    {
+        _holdCarrier.Clear();
+        _carrierHolds.Clear();
+        for (var mi = 0; mi < Machines.Count; mi++)
+        {
+            foreach (var (ci, id) in Machines[mi].Holds)
+            {
+                if (!Gid.TryGetValue((mi, ci), out var g) || g is null || Machines[mi].Proxy.ContainsKey(ci) || CapOf(g.Value) is null)
+                    continue;
+                _holdCarrier[g.Value] = id;
+                if (!_carrierHolds.TryGetValue(id, out var list))
+                    _carrierHolds[id] = list = [];
+                list.Add(g.Value);
+            }
+        }
+        if (_rrot.Length != Machines.Count)
+        {
+            var next = new int[Machines.Count];
+            Array.Copy(_rrot, next, _rrot.Length < next.Length ? _rrot.Length : next.Length);
+            _rrot = next;
+        }
+    }
+
+    /// <summary>Live index: tracked parcel ID -> global owner cell holding it.</summary>
+    internal Dictionary<int, int> ParcelHostIndex()
+    {
+        var index = new Dictionary<int, int>();
+        for (var g = 0; g < Cells.Count; g++)
+        {
+            if (DisciplineOf(g) == VesselCellDiscipline.Bag) continue;
+            foreach (var p in ParcelsOf(g))
+                if (p.Id > 0) index.TryAdd(p.Id, g);
+        }
+        return index;
+    }
+
+    /// <summary>Global ancestor cells of global cell <paramref name="g"/> (cell holding its carrier, upward); null if a carrier is not live.</summary>
+    private List<int>? ChainOf(int g, Dictionary<int, int> hostIndex)
+    {
+        var chain = new List<int>();
+        var cur = g;
+        while (_holdCarrier.TryGetValue(cur, out var id))
+        {
+            if (chain.Count > VesselLimits.MaxCarrierDepth + 1) return null;
+            if (!hostIndex.TryGetValue(id, out var host)) return null;
+            chain.Add(host);
+            cur = host;
+        }
+        return chain;
+    }
+
+    /// <summary>Nesting height of carrier <paramref name="id"/>: 1 + the deepest carrier riding in any of its holds.</summary>
+    private int HeightOf(int id, Dictionary<int, int> hostIndex, int guard = 0)
+    {
+        if (!_carrierHolds.TryGetValue(id, out var holds) || guard > VesselLimits.MaxCarrierDepth + 1)
+            return 0;
+        var best = 0;
+        foreach (var h in holds)
+        {
+            foreach (var p in ParcelsOf(h))
+            {
+                if (p.Id > 0 && _carrierHolds.ContainsKey(p.Id))
+                {
+                    var sub = HeightOf(p.Id, hostIndex, guard + 1);
+                    if (sub > best) best = sub;
+                }
+            }
+        }
+        return best + 1;
+    }
+
+    /// <summary>Membership read for <c>L in &lt;cell&gt; &lt;region&gt;</c> on machine <paramref name="mi"/>'s local cells.</summary>
+    internal bool? LocalInRegion(int mi, int cell, int region)
+    {
+        if (!Gid.TryGetValue((mi, cell), out var gs) || gs is null) return null;
+        if (!Gid.TryGetValue((mi, region), out var gr) || gr is null) return null;
+        if (gs.Value == gr.Value) return true;
+        if (!_holdCarrier.ContainsKey(gs.Value)) return false;
+        var chain = ChainOf(gs.Value, ParcelHostIndex());
+        if (chain is null) return null;
+        return chain.Contains(gr.Value);
+    }
+
     private void ResolveV4Additions()
     {
         StructuralRefusals.Clear();
         _krot = new int[Cells.Count];
+        _recipeQuarantine.Clear();
+        ResolveHolds();
         if (!UseGeneralExecutor)
             return;
 
@@ -457,6 +701,7 @@ public sealed partial class VesselWorld
             {
                 for (var pk = 0; pk < m.Pipes.Count; pk++)
                     Skip.Add((mi, pk));
+                _recipeQuarantine.Add(mi);
                 continue;
             }
             for (var pk = 0; pk < m.Pipes.Count; pk++)
@@ -589,6 +834,14 @@ public sealed partial class VesselWorld
                     p.Active = true;
                 }
             }
+            foreach (var r in m.Recipes)
+            {
+                if (r.Spare && !r.Active && !_recipeQuarantine.Contains(mi) && r.Recruit is { Count: > 0 }
+                    && r.Recruit.All(g => VesselWords.Holds(m.Word(g.Ref, m.State!), g.Mask, g.Certain)))
+                {
+                    r.Active = true;
+                }
+            }
         }
 
         // 2. Open pipes + compile active direction
@@ -648,6 +901,52 @@ public sealed partial class VesselWorld
         }
 
         VesselPipe GetPipe((int Mi, int K) key) => Machines[key.Mi].Pipes[key.K];
+
+        // 2b. V5 recipes open on tick-start words (same frame as pipe gates)
+        var recipeDetails = new List<VesselRecipeDetail>();
+        var recipeOpen = new bool[Machines.Count][];
+        for (var mi = 0; mi < Machines.Count; mi++)
+        {
+            var m = Machines[mi];
+            recipeOpen[mi] = new bool[m.Recipes.Count];
+            if (_recipeQuarantine.Contains(mi)) continue;
+            for (var ri = 0; ri < m.Recipes.Count; ri++)
+            {
+                var r = m.Recipes[ri];
+                if (!r.Active)
+                {
+                    if (r.Spare)
+                    {
+                        int? fi = null;
+                        VesselGate? fg = null;
+                        int? fs = null;
+                        for (var gi = 0; r.Recruit is not null && gi < r.Recruit.Count; gi++)
+                        {
+                            var sup = m.Word(r.Recruit[gi].Ref, m.State!);
+                            if (!VesselWords.Holds(sup, r.Recruit[gi].Mask, r.Recruit[gi].Certain))
+                            {
+                                fi = gi; fg = r.Recruit[gi]; fs = sup;
+                                break;
+                            }
+                        }
+                        recipeDetails.Add(new VesselRecipeDetail(tick, mi, ri, VesselRecipePressureKind.SpareInactive, 0, null, null, fi, fg?.Ref, fs));
+                    }
+                    continue;
+                }
+                var open = true;
+                for (var gi = 0; gi < r.Gates.Count; gi++)
+                {
+                    var sup = m.Word(r.Gates[gi].Ref, m.State!);
+                    if (!VesselWords.Holds(sup, r.Gates[gi].Mask, r.Gates[gi].Certain))
+                    {
+                        recipeDetails.Add(new VesselRecipeDetail(tick, mi, ri, VesselRecipePressureKind.GateClosed, 0, null, null, gi, r.Gates[gi].Ref, sup));
+                        open = false;
+                        break;
+                    }
+                }
+                recipeOpen[mi][ri] = open;
+            }
+        }
 
         // 3. Offer: Bag cells run multi-kind _krot offer; Fifo/Lifo run single-winning-mouth contiguous head prefix!
         var offerSeq = moves.Keys.ToDictionary(k => k, _ => new List<VesselParcel>());
@@ -834,6 +1133,10 @@ public sealed partial class VesselWorld
             }
         }
 
+        // 3b. V5 carrier guards on raw offers: hold-at-rest, depth, erasure (truncate the ordered prefix)
+        if (_carrierHolds.Count > 0)
+            GuardCarriers(tick, moves, offerSeq, idDetails);
+
         // 4. Accept: exact Core _irot loop recording unit-by-unit acceptance order per destination cell
         var acc = moves.Keys.ToDictionary(k => k, _ => 0);
         var acceptOrder = new Dictionary<int, List<(int Mi, int K)>>();
@@ -908,6 +1211,7 @@ public sealed partial class VesselWorld
         var pipeCursor = moves.Keys.ToDictionary(k => k, _ => 0);
         var exitOrdBySrc = new Dictionary<(int Mi, int Ci), int>();
         var aggByPipeKind = new Dictionary<(int Mi, int K, int Sk, int Dk), (VesselCompiledPipeDirection Dir, int Step, int Amt)>();
+        var kindExpect = n0Vec.Select(v => new long[v.Length]).ToArray();
 
         for (var dstG = 0; dstG < Cells.Count; dstG++)
         {
@@ -931,11 +1235,13 @@ public sealed partial class VesselWorld
                 {
                     n1Vec[mv.Dir.SrcGid][sk] -= pipe.Cost;
                     expectTotal -= pipe.Cost;
+                    kindExpect[mv.Dir.SrcGid][sk] -= pipe.Cost;
                 }
                 if (dstIsFin)
                 {
                     n1Vec[dstG][dk] += 1;
                     expectTotal += 1;
+                    kindExpect[dstG][dk] += 1;
                     if (!acceptedIntoCellByKind.TryGetValue(dstG, out var arr))
                         acceptedIntoCellByKind[dstG] = arr = new int[n1Vec[dstG].Length];
                     arr[dk]++;
@@ -998,6 +1304,18 @@ public sealed partial class VesselWorld
             }
         }
 
+        // 4'. V5 atomic local recipes on post-pipe stock (phase-start budget, per-machine rotor)
+        var recipeFirings = new List<VesselRecipeFiring>();
+        var firedBy = new int[Machines.Count][];
+        var heldByRoom = new int[Machines.Count][];
+        for (var mi = 0; mi < Machines.Count; mi++)
+        {
+            firedBy[mi] = new int[Machines[mi].Recipes.Count];
+            heldByRoom[mi] = new int[Machines[mi].Recipes.Count];
+        }
+        RunRecipes(tick, recipeOpen, n0Vec, n1Vec, kindExpect, ref expectTotal, ref totalQuantumWork, ref quantumWorkCapped,
+            firedBy, heldByRoom, recipeFirings, recipeDetails);
+
         // 4 non-tautological bridge conservation assertions (bypassed only when initial root had StructuralRefusals)
         long finSum0 = 0;
         long finSum1 = 0;
@@ -1018,6 +1336,12 @@ public sealed partial class VesselWorld
             }
             if (enforceBridgeAsserts && s1 > cap.Value)
                 throw new InvalidOperationException($"Shared capacity invariant violated at cell {g}: {s1} > {cap.Value}.");
+            if (enforceBridgeAsserts)
+            {
+                for (var k = 0; k < n1Vec[g].Length && k < kindExpect[g].Length; k++)
+                    if (n1Vec[g][k] - n0Vec[g][k] != kindExpect[g][k])
+                        throw new InvalidOperationException($"Per-kind accounting violated at cell {g} kind {k}.");
+            }
 
             if (enforceBridgeAsserts && DisciplineOf(g) != VesselCellDiscipline.Bag)
             {
@@ -1096,6 +1420,25 @@ public sealed partial class VesselWorld
             }
         }
 
+        // Bridge (I-e): every hold's carrier is live after Move and Recipes, and the hold forest stays acyclic
+        if (enforceBridgeAsserts && _holdCarrier.Count > 0)
+        {
+            foreach (var (holdG, carrier) in _holdCarrier)
+            {
+                if (!liveAfter.TryGetValue(carrier, out _))
+                    throw new InvalidOperationException($"Bridge (I-e) violated: carrier {carrier} of hold cell {holdG} is not live.");
+                var seen = new HashSet<int> { holdG };
+                var cur = holdG;
+                while (_holdCarrier.TryGetValue(cur, out var c) && liveAfter.TryGetValue(c, out var loc))
+                {
+                    if (!Gid.TryGetValue(loc, out var lg) || lg is null) break;
+                    if (!seen.Add(lg.Value))
+                        throw new InvalidOperationException($"Bridge (I-e) violated: containment cycle through cell {holdG}.");
+                    cur = lg.Value;
+                }
+            }
+        }
+
         // Build new state per machine
         var prevs = new List<VesselMachineState>(Machines.Count);
         for (var mi = 0; mi < Machines.Count; mi++)
@@ -1156,7 +1499,10 @@ public sealed partial class VesselWorld
                 GWord = [.. prev.GWord],
                 L = [.. prev.L],
                 K = [.. prev.K],
-                A = Enumerable.Repeat(1, m.Joins.Count).ToArray()
+                A = Enumerable.Repeat(1, m.Joins.Count).ToArray(),
+                X = firedBy[mi],
+                Z = heldByRoom[mi],
+                KOccluded = null
             };
         }
 
@@ -1165,6 +1511,236 @@ public sealed partial class VesselWorld
             Machines[mi].Judge(Machines[mi].State!, prevs[mi]);
         Gather();
 
-        LastTick = new VesselTickTelemetry(unitTransfers, typedTransfers, idDetails, acceptedIntoCellByKind, quantumWorkCapped);
+        LastTick = new VesselTickTelemetry(unitTransfers, typedTransfers, idDetails, acceptedIntoCellByKind, quantumWorkCapped)
+        {
+            RecipeFirings = recipeFirings,
+            RecipeDetails = recipeDetails
+        };
+    }
+    /// <summary>V5 carrier guards over the raw offers of this tick. Every carrier offered anywhere is "moving";
+    /// a carrier unit waits (its ordered prefix is truncated before Accept) when its destination would erase its
+    /// identity, when the destination hold rides (at any depth) on a moving carrier (hold-at-rest: this alone makes a
+    /// runtime containment cycle impossible, in any arbitration order), or when arriving would nest too deep.</summary>
+    private void GuardCarriers(
+        int tick,
+        Dictionary<(int Mi, int K), (VesselCompiledPipeDirection Dir, int Step)> moves,
+        Dictionary<(int Mi, int K), List<VesselParcel>> offerSeq,
+        List<VesselIdPressureDetail> idDetails)
+    {
+        var moving = new HashSet<int>();
+        foreach (var seq in offerSeq.Values)
+            foreach (var u in seq)
+                if (u.Id > 0 && _carrierHolds.ContainsKey(u.Id))
+                    moving.Add(u.Id);
+        if (moving.Count == 0)
+            return;
+
+        var hostIndex = ParcelHostIndex();
+        foreach (var (key, mv) in moves)
+        {
+            if (!offerSeq.TryGetValue(key, out var seq))
+                continue;
+            for (var r = 0; r < seq.Count; r++)
+            {
+                var u = seq[r];
+                if (u.Id <= 0 || !_carrierHolds.ContainsKey(u.Id))
+                    continue;
+                var dst = mv.Dir.DstGid;
+                VesselIdPressureKind? held = null;
+                if (CapOf(dst) is null || DisciplineOf(dst) == VesselCellDiscipline.Bag || mv.Dir.Coarsened)
+                {
+                    held = VesselIdPressureKind.CarrierErasureHeld;
+                }
+                else
+                {
+                    var depth = 0;
+                    var cur = dst;
+                    var guard = 0;
+                    while (_holdCarrier.TryGetValue(cur, out var c) && guard++ <= VesselLimits.MaxCarrierDepth + 1)
+                    {
+                        depth++;
+                        if (moving.Contains(c))
+                        {
+                            held = VesselIdPressureKind.HoldInMotion;
+                            break;
+                        }
+                        if (!hostIndex.TryGetValue(c, out var host))
+                            break;
+                        cur = host;
+                    }
+                    if (held is null && depth + HeightOf(u.Id, hostIndex) > VesselLimits.MaxCarrierDepth)
+                        held = VesselIdPressureKind.ContainmentDepth;
+                }
+                if (held is { } kind)
+                {
+                    idDetails.Add(new VesselIdPressureDetail(
+                        tick, key.Mi, key.K, kind,
+                        mv.Dir.SrcOwnerMachine, mv.Dir.SrcOwnerCell, u.Id, u.Kind, null));
+                    seq.RemoveRange(r, seq.Count - r);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// <summary>V5 phase 4: atomic local recipes. Each machine's open recipes are visited by a fair rotor, one firing
+    /// at a time. A firing is admitted only if every aggregated input is covered by the remaining phase-start stock and
+    /// every cell's net expansion <c>max(0, out - in)</c> fits the remaining phase-start room; it then applies all
+    /// deltas at once. Products and freed room are not available to other firings until the next tick.</summary>
+    private void RunRecipes(
+        int tick,
+        bool[][] recipeOpen,
+        int[][] n0Vec,
+        int[][] n1Vec,
+        long[][] kindExpect,
+        ref int expectTotal,
+        ref int totalQuantumWork,
+        ref bool quantumWorkCapped,
+        int[][] firedBy,
+        int[][] heldByRoom,
+        List<VesselRecipeFiring> firings,
+        List<VesselRecipeDetail> details)
+    {
+        if (Machines.All(m => m.Recipes.Count == 0))
+            return;
+
+        var remStock = n1Vec.Select(v => (int[])v.Clone()).ToArray();
+        var remRoom = new int[Cells.Count];
+        var used = n1Vec.Select(v => new int[v.Length]).ToArray();
+        for (var g = 0; g < Cells.Count; g++)
+        {
+            if (CapOf(g) is not int cap) continue;
+            long sum = 0;
+            foreach (var x in n1Vec[g]) sum += x;
+            remRoom[g] = cap - (int)sum;
+        }
+
+        List<(int G, int Cell, int K, long Q)> Aggregate(VesselMachine m, List<VesselRecipeTerm> terms)
+        {
+            var list = new List<(int G, int Cell, int K, long Q)>();
+            foreach (var t in terms)
+            {
+                var g = m.GlobalCell(t.Cell)!.Value;
+                var at = list.FindIndex(e => e.G == g && e.K == t.Kind);
+                if (at >= 0) list[at] = (g, t.Cell, t.Kind, list[at].Q + t.Count);
+                else list.Add((g, t.Cell, t.Kind, t.Count));
+            }
+            return list;
+        }
+
+        static int ClampInt(long v) => v > int.MaxValue ? int.MaxValue : (v < 0 ? 0 : (int)v);
+
+        for (var mi = 0; mi < Machines.Count; mi++)
+        {
+            var m = Machines[mi];
+            var count = m.Recipes.Count;
+            if (count == 0 || _recipeQuarantine.Contains(mi))
+                continue;
+            var blocked = new bool[count];
+            var pos = _rrot[mi] % count;
+            while (true)
+            {
+                var progressed = false;
+                for (var d = 0; d < count; d++)
+                {
+                    var idx = (pos + d) % count;
+                    var r = m.Recipes[idx];
+                    if (!recipeOpen[mi][idx] || blocked[idx] || firedBy[mi][idx] >= r.Width)
+                        continue;
+
+                    var need = Aggregate(m, r.Inputs);
+                    var outs = Aggregate(m, r.Outputs);
+
+                    VesselRecipeDetail? fail = null;
+                    foreach (var (g, cell, k, q) in need)
+                    {
+                        var have = remStock[g][k];
+                        if (have >= q) continue;
+                        var contested = (long)n0Vec[g][k] - used[g][k] >= q;
+                        fail = new VesselRecipeDetail(tick, mi, idx,
+                            contested ? VesselRecipePressureKind.InputContested : VesselRecipePressureKind.InputShort,
+                            ClampInt(q - have), cell, k);
+                        break;
+                    }
+
+                    var net = new Dictionary<int, (int Cell, long Net)>();
+                    if (fail is null)
+                    {
+                        foreach (var (g, cell, _, q) in outs)
+                            net[g] = net.TryGetValue(g, out var e) ? (e.Cell, e.Net + q) : (cell, q);
+                        foreach (var (g, cell, _, q) in need)
+                            net[g] = net.TryGetValue(g, out var e) ? (e.Cell, e.Net - q) : (cell, -q);
+                        foreach (var (g, (cell, n)) in net)
+                        {
+                            if (n <= 0 || remRoom[g] >= n) continue;
+                            fail = new VesselRecipeDetail(tick, mi, idx, VesselRecipePressureKind.RoomShort, ClampInt(n - remRoom[g]), cell, null);
+                            var payable = r.Width - firedBy[mi][idx];
+                            foreach (var (ig, _, ik, iq) in need)
+                            {
+                                var b = remStock[ig][ik] / iq;
+                                if (b < payable) payable = (int)b;
+                            }
+                            heldByRoom[mi][idx] = payable;
+                            break;
+                        }
+                    }
+
+                    if (fail is { } f)
+                    {
+                        details.Add(f);
+                        blocked[idx] = true;
+                        continue;
+                    }
+
+                    long cost = 0;
+                    foreach (var e in need) cost += e.Q;
+                    foreach (var e in outs) cost += e.Q;
+                    if (totalQuantumWork + cost > VesselLimits.MaxQuantumWorkPerTick)
+                    {
+                        quantumWorkCapped = true;
+                        details.Add(new VesselRecipeDetail(tick, mi, idx, VesselRecipePressureKind.WorkCapped, ClampInt(cost), null, null));
+                        blocked[idx] = true;
+                        continue;
+                    }
+
+                    foreach (var (g, _, k, q) in need)
+                    {
+                        var qi = (int)q;
+                        remStock[g][k] -= qi;
+                        used[g][k] += qi;
+                        n1Vec[g][k] -= qi;
+                        kindExpect[g][k] -= qi;
+                        expectTotal -= qi;
+                    }
+                    foreach (var (g, _, k, q) in outs)
+                    {
+                        var qi = (int)q;
+                        n1Vec[g][k] += qi;
+                        kindExpect[g][k] += qi;
+                        expectTotal += qi;
+                    }
+                    foreach (var (g, (_, n)) in net)
+                        if (n > 0) remRoom[g] -= (int)n;
+                    totalQuantumWork += (int)cost;
+                    firedBy[mi][idx]++;
+                    pos = (idx + 1) % count;
+                    progressed = true;
+                    break;
+                }
+                if (!progressed)
+                    break;
+            }
+            _rrot[mi] = pos;
+
+            for (var idx = 0; idx < count; idx++)
+            {
+                var b = firedBy[mi][idx];
+                if (b == 0) continue;
+                var r = m.Recipes[idx];
+                firings.Add(new VesselRecipeFiring(tick, mi, idx, b,
+                    [.. r.Inputs.Select(t => t with { Count = t.Count * b })],
+                    [.. r.Outputs.Select(t => t with { Count = t.Count * b })]));
+            }
+        }
     }
 }

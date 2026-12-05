@@ -38,7 +38,13 @@ public enum VesselAnchorKind
     TypedContamination,
     TypedDelivery,
     HeadBlocked,
-    BuriedParcel
+    BuriedParcel,
+    /// <summary>V5: a carrier (or the hold riding on it) is not inside the wanted region.</summary>
+    CarrierNotInRegion,
+    /// <summary>V5: an observer's socket view is (or is not) screened against the goal.</summary>
+    ViewOccluded,
+    /// <summary>V5: a local recipe was held (spare, gate, input, or room).</summary>
+    RecipeBlocked
 }
 
 /// <summary>One concrete structural anchor that constrains candidate skeleton bindings.</summary>
@@ -54,7 +60,10 @@ public sealed record VesselAnchor(
     int CaseIndex = 0,
     int? KindIndex = null,
     int? ParcelId = null,
-    int? ClauseIndex = null);
+    int? ClauseIndex = null,
+    int? Socket = null,
+    int? Recipe = null,
+    VesselRecipePressureKind? RecipePressure = null);
 
 /// <summary>One concrete lowered proposal emitted by a binding source.
 /// <paramref name="Lens"/> is human diagnostic metadata only and is never read by verification or planning logic.
@@ -87,14 +96,12 @@ public static class VesselSkeletons
     {
         if (VesselCertify.IsFiatAction(edit))
             return VesselEditClass.Fiat;
-        var tokens = edit.Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        if (tokens.Length == 0)
+        var eff = VesselEdits.ClassifyEdit(edit);
+        if (eff == VesselEditEffect.None)
             return VesselEditClass.Fiat;
-        return tokens[0] switch
-        {
-            "recruit" or "cut" or "plug" => VesselEditClass.Actuate,
-            _ => VesselEditClass.Rewire
-        };
+        return eff == VesselEditEffect.Actuation
+            ? VesselEditClass.Actuate
+            : VesselEditClass.Rewire;
     }
 
     public static bool IsIdempotentEdit(string edit)

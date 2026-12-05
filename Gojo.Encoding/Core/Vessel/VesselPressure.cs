@@ -71,6 +71,18 @@ public sealed record VesselPressureTrace(
     public IReadOnlyList<VesselTickSnapshot> Snapshots { get; init; } = [];
     public IReadOnlyList<VesselStructuralRefusal> StructuralRefusals { get; init; } = [];
     public bool QuantumWorkCapped { get; init; }
+    internal static readonly IReadOnlyDictionary<int, VesselTickSnapshot> EmptyPreTick =
+        new System.Collections.ObjectModel.ReadOnlyDictionary<int, VesselTickSnapshot>(new Dictionary<int, VesselTickSnapshot>());
+
+    /// <summary>V5: sparse pre-tick frames, keyed by tick t &gt;= 1, captured after <c>Apply(t)</c> and before
+    /// <c>Tick(t)</c>, present only when at least one edit was applied at that tick. Evidence only.</summary>
+    public IReadOnlyDictionary<int, VesselTickSnapshot> PreTickSnapshots { get; init; } = EmptyPreTick;
+    /// <summary>V5: every recipe firing, in tick then machine then recipe order.</summary>
+    public IReadOnlyList<VesselRecipeFiring> RecipeFirings { get; init; } = [];
+    /// <summary>V5: structured recipe pressure witnesses.</summary>
+    public IReadOnlyList<VesselRecipeDetail> RecipeDetails { get; init; } = [];
+    /// <summary>V5: occluded socket reads (tick 0 is the Init gather).</summary>
+    public IReadOnlyList<VesselViewDetail> ViewDetails { get; init; } = [];
 }
 
 /// <summary>Read-only structured pressure and accepted-transfer sampler over a cloned
@@ -146,8 +158,10 @@ public static class VesselPressureRead
             }
         }
 
+        var appliedAtTick = 0;
         int? Apply(int tick)
         {
+            appliedAtTick = 0;
             for (var i = 0; i < all.Count; i++)
             {
                 var te = all[i];
@@ -155,6 +169,7 @@ public static class VesselPressureRead
                     continue;
                 if (!VesselEdits.TryApply(copy[te.MachineIndex], te.Edit, out _, out _, scope: copy, machineIndex: te.MachineIndex))
                     return i;
+                appliedAtTick++;
             }
             return null;
         }
@@ -182,6 +197,10 @@ public static class VesselPressureRead
         var seenStructRefusals = new HashSet<VesselStructuralRefusal>();
         var allStructRefusals = new List<VesselStructuralRefusal>();
         var anyQuantumCapped = false;
+        Dictionary<int, VesselTickSnapshot>? preTick = null;
+        var recipeFirings = new List<VesselRecipeFiring>();
+        var recipeDetails = new List<VesselRecipeDetail>();
+        var viewDetails = new List<VesselViewDetail>(world.LastViewDetails);
 
         snapshots.Add(CaptureSnapshot(0, world, copy));
         CollectSkipEvents(world, 0, events, seenWorldRefusals, seenOpenSkips, seenDanglingCells, seenStructRefusals, allStructRefusals);
@@ -202,9 +221,15 @@ public static class VesselPressureRead
                     IdentityDetails = idDetails,
                     Snapshots = snapshots,
                     StructuralRefusals = allStructRefusals,
-                    QuantumWorkCapped = anyQuantumCapped
+                    QuantumWorkCapped = anyQuantumCapped,
+                    PreTickSnapshots = preTick ?? VesselPressureTrace.EmptyPreTick,
+                    RecipeFirings = recipeFirings,
+                    RecipeDetails = recipeDetails,
+                    ViewDetails = viewDetails
                 };
             }
+            if (appliedAtTick > 0)
+                (preTick ??= [])[t] = CaptureSnapshot(t, world, copy);
 
             var n0 = new int[world.Cells.Count];
             var n0Vec = new int[world.Cells.Count][];
@@ -332,6 +357,8 @@ public static class VesselPressureRead
                 typedTransfers.AddRange(lt.AggregatedTypedTransfers);
                 unitTransfers.AddRange(lt.UnitTransfers);
                 idDetails.AddRange(lt.IdentityDetails);
+                recipeFirings.AddRange(lt.RecipeFirings);
+                recipeDetails.AddRange(lt.RecipeDetails);
                 if (lt.QuantumWorkCapped)
                 {
                     anyQuantumCapped = true;
@@ -339,13 +366,16 @@ public static class VesselPressureRead
                 }
             }
 
+            viewDetails.AddRange(world.LastViewDetails);
             CollectSkipEvents(world, t, events, seenWorldRefusals, seenOpenSkips, seenDanglingCells, seenStructRefusals, allStructRefusals);
 
             var headOrOrderBlockedPipes = new HashSet<(int Mi, int K)>();
             if (world.LastTick is { } lt2)
             {
                 foreach (var d in lt2.IdentityDetails)
-                    if (d.Kind is VesselIdPressureKind.HeadBlocked or VesselIdPressureKind.OrderHeld or VesselIdPressureKind.BlockedByOrder && d.Pipe is int dp)
+                    if (d.Kind is VesselIdPressureKind.HeadBlocked or VesselIdPressureKind.OrderHeld or VesselIdPressureKind.BlockedByOrder
+                        or VesselIdPressureKind.HoldInMotion or VesselIdPressureKind.ContainmentDepth or VesselIdPressureKind.CarrierErasureHeld
+                        && d.Pipe is int dp)
                         headOrOrderBlockedPipes.Add((d.Machine, dp));
             }
 
@@ -544,7 +574,11 @@ public static class VesselPressureRead
             IdentityDetails = idDetails,
             Snapshots = snapshots,
             StructuralRefusals = allStructRefusals,
-            QuantumWorkCapped = anyQuantumCapped
+            QuantumWorkCapped = anyQuantumCapped,
+            PreTickSnapshots = preTick ?? VesselPressureTrace.EmptyPreTick,
+            RecipeFirings = recipeFirings,
+            RecipeDetails = recipeDetails,
+            ViewDetails = viewDetails
         };
     }
 
@@ -581,7 +615,11 @@ public static class VesselPressureRead
                 discs,
                 m.Marks.Count,
                 m.Goals.Count,
-                [.. m.Sockets]));
+                [.. m.Sockets])
+            {
+                Holds = new Dictionary<int, int>(m.Holds),
+                RecipeCount = m.Recipes.Count
+            });
         }
 
         return new VesselTickSnapshot(tick, states, jumps, topos);

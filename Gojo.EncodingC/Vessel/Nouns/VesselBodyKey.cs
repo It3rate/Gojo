@@ -204,6 +204,8 @@ public readonly record struct VesselBodyKey(string Structure, string State, bool
                 copy.InitialParcels[newIdx] = new List<VesselParcel>(plist);
             if (machine.ProxyKindMaps.TryGetValue(oldIdx, out var kmap))
                 copy.ProxyKindMaps[newIdx] = (int[])kmap.Clone();
+            if (machine.Holds.TryGetValue(oldIdx, out var holdCarrier))
+                copy.Holds[newIdx] = holdCarrier;
         }
         foreach (var (a, b) in machine.Pins)
             copy.Pins.Add((oldToNew[a], oldToNew[b]));
@@ -232,6 +234,8 @@ public readonly record struct VesselBodyKey(string Structure, string State, bool
                 mc.MarkAtom = RemapAtom(mc.MarkAtom, oldToNew);
             if (mc.PathCell is int pc)
                 mc.PathCell = oldToNew[pc];
+            if (mc.RegionCell is int rc)
+                mc.RegionCell = oldToNew[rc];
             copy.Marks.Add(mc);
         }
         foreach (var g in machine.Goals)
@@ -241,6 +245,22 @@ public readonly record struct VesselBodyKey(string Structure, string State, bool
         foreach (var pr in machine.Port)
             copy.Port.Add(RemapRef(pr, oldToNew));
         copy.Sockets.AddRange(machine.Sockets);
+        foreach (var (sj, vgates) in machine.SocketGates)
+            copy.SocketGates[sj] = vgates.Select(g => g with { Ref = RemapRef(g.Ref, oldToNew) }).ToList();
+        foreach (var r in machine.Recipes)
+        {
+            var rc = new VesselRecipe(
+                r.Inputs.Select(t => t with { Cell = oldToNew[t.Cell] }).ToList(),
+                r.Outputs.Select(t => t with { Cell = oldToNew[t.Cell] }).ToList(),
+                r.Width,
+                r.Gates.Select(g => g with { Ref = RemapRef(g.Ref, oldToNew) }).ToList(),
+                r.Spare,
+                r.Recruit?.Select(g => g with { Ref = RemapRef(g.Ref, oldToNew) }).ToList())
+            {
+                Active = r.Active
+            };
+            copy.Recipes.Add(rc);
+        }
         return copy;
     }
 
@@ -614,6 +634,63 @@ public readonly record struct VesselBodyKey(string Structure, string State, bool
             }
         }
 
+        // V5 Holds, SocketGates, Recipes, InRegion marks
+        if (m.Holds.Count > 0)
+        {
+            sb.Append("|HD:");
+            foreach (var (hc, cid) in m.Holds.OrderBy(kv => oldToNew[kv.Key]))
+                sb.Append(oldToNew[hc]).Append('^').Append(cid).Append(',');
+        }
+        if (m.SocketGates.Count > 0)
+        {
+            sb.Append("|KG:");
+            foreach (var (sj, vgates) in m.SocketGates.OrderBy(kv => kv.Key))
+            {
+                sb.Append(sj).Append(':');
+                foreach (var g in vgates)
+                {
+                    var gr = RemapRef(g.Ref, oldToNew);
+                    sb.Append((int)gr.Kind).Append('.').Append(gr.Index).Append(g.Certain ? '=' : '~').Append(g.Mask).Append(';');
+                }
+                sb.Append(',');
+            }
+        }
+        if (m.Recipes.Count > 0)
+        {
+            sb.Append("|R:");
+            foreach (var r in m.Recipes)
+            {
+                sb.Append(r.Spare ? (r.Active ? 'R' : 'S') : (r.Active ? 'A' : 'C')).Append(r.Width).Append('[');
+                foreach (var t in r.Inputs) sb.Append(oldToNew[t.Cell]).Append('#').Append(t.Kind).Append(':').Append(t.Count).Append('+');
+                sb.Append("->");
+                foreach (var t in r.Outputs) sb.Append(oldToNew[t.Cell]).Append('#').Append(t.Kind).Append(':').Append(t.Count).Append('+');
+                foreach (var g in r.Gates)
+                {
+                    var gr = RemapRef(g.Ref, oldToNew);
+                    sb.Append('?').Append((int)gr.Kind).Append('.').Append(gr.Index).Append(g.Certain ? '=' : '~').Append(g.Mask);
+                }
+                if (r.Recruit is not null)
+                {
+                    foreach (var g in r.Recruit)
+                    {
+                        var gr = RemapRef(g.Ref, oldToNew);
+                        sb.Append('^').Append((int)gr.Kind).Append('.').Append(gr.Index).Append(g.Certain ? '=' : '~').Append(g.Mask);
+                    }
+                }
+                sb.Append("],");
+            }
+        }
+        if (m.Marks.Any(mk => mk.Kind == VesselMarkKind.InRegion))
+        {
+            sb.Append("|IR:");
+            for (var mi = 0; mi < m.Marks.Count; mi++)
+            {
+                var mk = m.Marks[mi];
+                if (mk.Kind == VesselMarkKind.InRegion && mk.PathCell is int sc && mk.RegionCell is int rc)
+                    sb.Append(mi).Append(':').Append(oldToNew[sc]).Append('>').Append(oldToNew[rc]).Append(',');
+            }
+        }
+
         return sb.ToString();
     }
 
@@ -927,6 +1004,10 @@ public readonly record struct VesselBodyKey(string Structure, string State, bool
             {
                 sb.Append(newCellForOld[mk.PathCell!.Value]);
             }
+            else if (mk.Kind == VesselMarkKind.InRegion)
+            {
+                sb.Append(newCellForOld[mk.PathCell!.Value]).Append('>').Append(newCellForOld[mk.RegionCell!.Value]);
+            }
             else
             {
                 if (mk.AtomKind is int ak && AtomCellIndex(mk.Atom) is int ac)
@@ -975,6 +1056,55 @@ public readonly record struct VesselBodyKey(string Structure, string State, bool
             if (s.Formal) sb.Append("(?)");
             else if (nounRef.Contains(s.Peer)) sb.Append("(INT:").Append(s.Peer - nounRef.FirstMachine).Append('.').Append(s.Lane).Append(')');
             else sb.Append("(EXT:W)");
+        }
+
+        // V5 Holds (canonical alpha-renamed carrier IDs), SocketGates, Recipes, InRegion marks
+        if (m.Holds.Count > 0)
+        {
+            sb.Append("|HD");
+            foreach (var (hc, cid) in m.Holds.OrderBy(kv => newCellForOld[kv.Key]))
+            {
+                var mappedCid = idMap.TryGetValue(cid, out var cRank) ? cRank : -cid;
+                sb.Append('(').Append(newCellForOld[hc]).Append('^').Append(mappedCid).Append(')');
+            }
+        }
+        if (m.SocketGates.Count > 0)
+        {
+            sb.Append("|KG");
+            foreach (var (sj, vgates) in m.SocketGates.OrderBy(kv => kv.Key))
+            {
+                sb.Append('(').Append(sj).Append(':');
+                foreach (var g in vgates)
+                    sb.Append(RemapRef(g.Ref, newCellForOld)).Append(g.Certain ? '=' : '~').Append(g.Mask).Append(';');
+                sb.Append(')');
+            }
+        }
+        if (m.Recipes.Count > 0)
+        {
+            sb.Append("|R");
+            foreach (var r in m.Recipes)
+            {
+                sb.Append('(').Append(r.Spare ? (r.Active ? 'R' : 'S') : (r.Active ? 'A' : 'C')).Append(r.Width).Append(':');
+                foreach (var t in r.Inputs) sb.Append(newCellForOld[t.Cell]).Append('#').Append(newKindForOld[t.Kind]).Append(':').Append(t.Count).Append('+');
+                sb.Append("->");
+                foreach (var t in r.Outputs) sb.Append(newCellForOld[t.Cell]).Append('#').Append(newKindForOld[t.Kind]).Append(':').Append(t.Count).Append('+');
+                foreach (var g in r.Gates)
+                    sb.Append('?').Append(RemapRef(g.Ref, newCellForOld)).Append(g.Certain ? '=' : '~').Append(g.Mask);
+                if (r.Recruit is not null)
+                    foreach (var g in r.Recruit)
+                        sb.Append('^').Append(RemapRef(g.Ref, newCellForOld)).Append(g.Certain ? '=' : '~').Append(g.Mask);
+                sb.Append(')');
+            }
+        }
+        if (m.Marks.Any(mk => mk.Kind == VesselMarkKind.InRegion))
+        {
+            sb.Append("|IR");
+            for (var mi = 0; mi < m.Marks.Count; mi++)
+            {
+                var mk = m.Marks[mi];
+                if (mk.Kind == VesselMarkKind.InRegion && mk.PathCell is int sc && mk.RegionCell is int rc)
+                    sb.Append('(').Append(mi).Append(':').Append(newCellForOld[sc]).Append('>').Append(newCellForOld[rc]).Append(')');
+            }
         }
 
         // Joint goal-parcel handle transport (only in State when caller provided handles)

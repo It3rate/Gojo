@@ -24,6 +24,12 @@ public sealed partial class VesselMachine
     public List<VesselJoin> Joins { get; set; } = [];
     public List<VesselRef> Port { get; set; } = [];
     public List<VesselEndpoint> Sockets { get; set; } = [];
+    /// <summary>Sparse V5 ride-along holds: local owned finite cell -> positive carrier parcel ID it rides on.</summary>
+    public Dictionary<int, int> Holds { get; set; } = [];
+    /// <summary>Sparse V5 per-socket view gates: socket index -> gates evaluated on this observer's own words.</summary>
+    public Dictionary<int, List<VesselGate>> SocketGates { get; set; } = [];
+    /// <summary>V5 atomic local recipes over this machine's owned finite Bag cells.</summary>
+    public List<VesselRecipe> Recipes { get; set; } = [];
     public int Jumps { get; set; }
 
     internal VesselWorld? World { get; set; }
@@ -48,7 +54,10 @@ public sealed partial class VesselMachine
         Goals = [.. Goals],
         Joins = [.. Joins],
         Port = [.. Port],
-        Sockets = [.. Sockets]
+        Sockets = [.. Sockets],
+        Holds = new Dictionary<int, int>(Holds),
+        SocketGates = SocketGates.ToDictionary(kv => kv.Key, kv => new List<VesselGate>(kv.Value)),
+        Recipes = [.. Recipes.Select(r => r.Clone())]
     };
 
     // ---- Cells through the world ------------------------------------------
@@ -190,6 +199,8 @@ public sealed partial class VesselMachine
             case 'g': return st.G[i];
             case 'r': return st.R[i];
             case 's': return st.S[i];
+            case 'x': return i < st.X.Length ? st.X[i] : null;
+            case 'z': return i < st.Z.Length ? st.Z[i] : null;
             default:
                 throw new FormatException($"Unknown atom '{atom}'.");
         }
@@ -273,7 +284,7 @@ public sealed partial class VesselMachine
 
     private (int X, int M, int H)? Coarse(VesselMark mk, VesselMachineState st)
     {
-        if (mk.Kind == VesselMarkKind.Open)
+        if (mk.Kind is VesselMarkKind.Open or VesselMarkKind.InRegion)
             return null;
         if (mk.Kind == VesselMarkKind.Path)
         {
@@ -289,6 +300,11 @@ public sealed partial class VesselMachine
     {
         if (mk.Kind == VesselMarkKind.Open)
             return mk.Support;
+        if (mk.Kind == VesselMarkKind.InRegion)
+        {
+            var inside = World?.LocalInRegion(MachineIndex, mk.PathCell ?? -1, mk.RegionCell ?? -1);
+            return inside is null ? VesselWords.AllMask : VesselWords.Bit(inside.Value ? VesselWords.After : VesselWords.Before);
+        }
 
         var c = Coarse(mk, st);
         if (c is null)
@@ -533,7 +549,9 @@ public sealed partial class VesselMachine
             GWord = Enumerable.Repeat(VesselWords.AllMask, Goals.Count).ToArray(),
             L = Enumerable.Repeat(VesselWords.AllMask, Marks.Count).ToArray(),
             K = Enumerable.Repeat(VesselWords.AllMask, Sockets.Count).ToArray(),
-            A = Enumerable.Repeat(1, Joins.Count).ToArray()
+            A = Enumerable.Repeat(1, Joins.Count).ToArray(),
+            X = new int[Recipes.Count],
+            Z = new int[Recipes.Count]
         };
         if (World is { UseGeneralExecutor: true } || !IsPlainV3)
         {
@@ -818,8 +836,12 @@ public sealed partial class VesselWorld
             }
         }
 
-        foreach (var m in Machines)
+        LastViewDetails = [];
+        for (var mi = 0; mi < Machines.Count; mi++)
         {
+            var m = Machines[mi];
+            var prevK = m.SocketGates.Count > 0 ? [.. m.State!.K] : Array.Empty<int>();
+            m.State!.KOccluded?.Clear();
             for (var j = 0; j < m.Sockets.Count; j++)
             {
                 var ep = m.Sockets[j];
@@ -828,10 +850,42 @@ public sealed partial class VesselWorld
                     m.State!.K[j] = VesselWords.AllMask;
                     continue;
                 }
+                if (ViewClosed(mi, j, prevK, ep) is { } closed)
+                {
+                    m.State!.K[j] = VesselWords.AllMask;
+                    (m.State.KOccluded ??= []).Add(j);
+                    LastViewDetails.Add(closed);
+                    continue;
+                }
                 var w = snap[ep.Peer][ep.Lane];
                 m.State!.K[j] = Machines[ep.Peer].Orient == m.Orient ? w : VesselWords.Reorient(w);
             }
         }
+    }
+
+    /// <summary>V5 view gates published by the most recent <see cref="Gather"/> (one per occluded socket).</summary>
+    internal List<VesselViewDetail> LastViewDetails { get; private set; } = [];
+
+    /// <summary>Evaluates socket <paramref name="j"/>'s V5 view gates on observer <paramref name="mi"/>'s own just-judged
+    /// landmarks/goals and previous-frame sockets. A gate whose operand is unread closes the view whatever its
+    /// certainty, so "unsure whether screened" is never "seen". Returns the witness when the view is closed.</summary>
+    private VesselViewDetail? ViewClosed(int mi, int j, int[] prevK, VesselEndpoint ep)
+    {
+        var m = Machines[mi];
+        if (!m.SocketGates.TryGetValue(j, out var gates) || gates.Count == 0)
+            return null;
+        var st = m.State!;
+        for (var gi = 0; gi < gates.Count; gi++)
+        {
+            var g = gates[gi];
+            var support = g.Ref.Kind == VesselRefKind.Socket
+                ? (g.Ref.Index >= 0 && g.Ref.Index < prevK.Length ? prevK[g.Ref.Index] : VesselWords.AllMask)
+                : m.Word(g.Ref, st);
+            var unread = support == VesselWords.AllMask;
+            if (unread || !VesselWords.Holds(support, g.Mask, g.Certain))
+                return new VesselViewDetail(_tickCounter, mi, j, gi, g.Ref, support, unread, ep.Peer, ep.Lane);
+        }
+        return null;
     }
 
     /// <summary>Samples one socket on a live machine without re-gathering unrelated relays.</summary>
@@ -842,6 +896,7 @@ public sealed partial class VesselWorld
         var m = Machines[mi];
         if (m.State is null || socketIdx < 0 || socketIdx >= m.Sockets.Count || socketIdx >= m.State.K.Length)
             return;
+        m.State.KOccluded?.Remove(socketIdx);
         var ep = m.Sockets[socketIdx];
         if (ep.Formal || ep.Peer < 0 || ep.Peer >= Machines.Count)
         {
@@ -852,6 +907,12 @@ public sealed partial class VesselWorld
         if (peer.State is null || ep.Lane < 0 || ep.Lane >= peer.Port.Count)
         {
             m.State.K[socketIdx] = VesselWords.AllMask;
+            return;
+        }
+        if (m.SocketGates.ContainsKey(socketIdx) && ViewClosed(mi, socketIdx, [.. m.State.K], ep) is not null)
+        {
+            m.State.K[socketIdx] = VesselWords.AllMask;
+            (m.State.KOccluded ??= []).Add(socketIdx);
             return;
         }
         var r = peer.Port[ep.Lane];
@@ -1233,6 +1294,14 @@ public static class VesselVerifier
                 if (pd[mi].Contains(m.Goals[j].Ref))
                     m.Goals[j] = m.Goals[j] with { Want = VesselWords.Reorient(m.Goals[j].Want), Reflected = !m.Goals[j].Reflected };
             }
+            foreach (var rr in m.Recipes)
+            {
+                rr.Gates = [.. rr.Gates.Select(g => pd[mi].Contains(g.Ref) ? g with { Mask = VesselWords.Reorient(g.Mask) } : g)];
+                if (rr.Recruit is not null)
+                    rr.Recruit = [.. rr.Recruit.Select(g => pd[mi].Contains(g.Ref) ? g with { Mask = VesselWords.Reorient(g.Mask) } : g)];
+            }
+            foreach (var sj in m.SocketGates.Keys.ToList())
+                m.SocketGates[sj] = [.. m.SocketGates[sj].Select(g => pd[mi].Contains(g.Ref) ? g with { Mask = VesselWords.Reorient(g.Mask) } : g)];
             for (var k = 0; k < m.Marks.Count; k++)
             {
                 var mk = m.Marks[k];
@@ -1328,6 +1397,12 @@ public static class VesselVerifier
             rm.CellDisciplines = m.CellDisciplines.ToDictionary(kv => perm[kv.Key], kv => kv.Value);
             rm.InitialParcels = m.InitialParcels.ToDictionary(kv => perm[kv.Key], kv => new List<VesselParcel>(kv.Value));
             rm.ProxyKindMaps = m.ProxyKindMaps.ToDictionary(kv => perm[kv.Key], kv => (int[])kv.Value.Clone());
+            rm.Holds = m.Holds.ToDictionary(kv => perm[kv.Key], kv => kv.Value);
+            foreach (var rr in rm.Recipes)
+            {
+                rr.Inputs = [.. rr.Inputs.Select(t => t with { Cell = perm[t.Cell] })];
+                rr.Outputs = [.. rr.Outputs.Select(t => t with { Cell = perm[t.Cell] })];
+            }
             string? RenameAtom(string? atom) =>
                 atom is { Length: >= 2 } && "nmoqp".Contains(atom[0])
                     ? $"{atom[0]}{perm[int.Parse(atom[1..])]}"
@@ -1344,6 +1419,11 @@ public static class VesselVerifier
             {
                 if (mk.Kind == VesselMarkKind.Path)
                     mk.PathCell = perm[mk.PathCell!.Value];
+                else if (mk.Kind == VesselMarkKind.InRegion)
+                {
+                    mk.PathCell = perm[mk.PathCell!.Value];
+                    mk.RegionCell = perm[mk.RegionCell!.Value];
+                }
                 else if (mk.Kind == VesselMarkKind.Read)
                 {
                     mk.Atom = RenameAtom(mk.Atom);

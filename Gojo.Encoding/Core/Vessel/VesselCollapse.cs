@@ -104,7 +104,7 @@ public static class VesselCollapse
                 }
                 var m = machines[mi];
                 if (m.KindCount > 1) hasMultiKind = true;
-                if (m.HasAnyOrderedCell)
+                if (m.HasAnyOrderedCell || m.UsesV5)
                 {
                     canTyped = false;
                     canK1 = false;

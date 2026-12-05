@@ -299,7 +299,141 @@ public static class VesselText
         return true;
     }
 
-    private static bool IsAtomKind(char c) => "nmpoqftbdgrs".Contains(c);
+    /// <summary>Reads one recipe side: <c>-</c> (empty) or <c>term[+term]...</c> where a term is <c>&lt;cell&gt;[#&lt;kind&gt;][:&lt;count&gt;]</c>.</summary>
+    private static bool TryParseRecipeSide(string side, int kindCount, out List<VesselRecipeTerm> terms, out string? refusal)
+    {
+        terms = [];
+        refusal = null;
+        if (side == "-")
+            return true;
+        foreach (var part in side.Split('+'))
+        {
+            var body = part;
+            var count = 1;
+            var colon = body.IndexOf(':');
+            if (colon >= 0)
+            {
+                if (!TryParseInt(body[(colon + 1)..], out count) || count < 1)
+                {
+                    refusal = $"bad recipe count in '{part}'";
+                    return false;
+                }
+                body = body[..colon];
+            }
+            var kind = 0;
+            var hash = body.IndexOf('#');
+            if (hash >= 0)
+            {
+                if (!TryParseNonNegative(body[(hash + 1)..], out kind) || kind >= kindCount)
+                {
+                    refusal = $"bad recipe kind in '{part}'";
+                    return false;
+                }
+                body = body[..hash];
+            }
+            else if (kindCount >= 2)
+            {
+                refusal = $"untyped recipe term '{part}' on K={kindCount}";
+                return false;
+            }
+            if (!TryParseNonNegative(body, out var cell))
+            {
+                refusal = $"bad recipe cell in '{part}'";
+                return false;
+            }
+            terms.Add(new VesselRecipeTerm(cell, kind, count));
+        }
+        return true;
+    }
+
+    /// <summary>Reads recipe tokens <c>in -&gt; out [width] [?gate]... [^trigger]... [+]</c> (V5).</summary>
+    public static bool TryParseRecipe(IReadOnlyList<string> t, bool spare, int kindCount, out VesselRecipe? recipe, out string? refusal, bool cut = false)
+    {
+        recipe = null;
+        refusal = null;
+        if (t.Count < 3 || t[1] != "->")
+        {
+            refusal = "a recipe needs '<in> -> <out>'";
+            return false;
+        }
+        if (t[0] == "-" || !TryParseRecipeSide(t[0], kindCount, out var inputs, out refusal))
+        {
+            refusal ??= "a recipe needs at least one input";
+            return false;
+        }
+        if (!TryParseRecipeSide(t[2], kindCount, out var outputs, out refusal))
+            return false;
+        var width = 1;
+        var sawWidth = false;
+        var recruited = false;
+        var gates = new List<VesselGate>();
+        var rec = new List<VesselGate>();
+        for (var i = 3; i < t.Count; i++)
+        {
+            var x = t[i];
+            if (x == "+" && spare && !recruited)
+            {
+                recruited = true;
+            }
+            else if (x[0] == '?')
+            {
+                if (!TryParseGate(x[1..], out var g, out refusal))
+                    return false;
+                gates.Add(g);
+            }
+            else if (x[0] == '^')
+            {
+                if (!spare)
+                {
+                    refusal = "only spare recipes (R~) may carry ^triggers";
+                    return false;
+                }
+                if (!TryParseGate(x[1..], out var g, out refusal))
+                    return false;
+                rec.Add(g);
+            }
+            else if (!sawWidth && TryParseInt(x, out width) && width >= 1)
+            {
+                sawWidth = true;
+            }
+            else
+            {
+                refusal = $"bad recipe token '{x}'";
+                return false;
+            }
+        }
+        recipe = new VesselRecipe(inputs, outputs, width, gates, spare, spare ? rec : null);
+        if (cut)
+            recipe.Active = false;
+        else if (spare && recruited)
+            recipe.Active = true;
+        return true;
+    }
+
+    private static string RecipeSide(List<VesselRecipeTerm> terms, int kindCount) =>
+        terms.Count == 0
+            ? "-"
+            : string.Join("+", terms.Select(t =>
+                $"{t.Cell}{(kindCount > 1 ? $"#{t.Kind}" : "")}{(t.Count != 1 ? $":{t.Count}" : "")}"));
+
+    /// <summary>One recipe as its V5 line body (after <c>R</c>/<c>R~</c>/<c>R!</c>).</summary>
+    public static string WriteRecipe(VesselRecipe r, int kindCount)
+    {
+        var sb = new StringBuilder();
+        sb.Append(RecipeSide(r.Inputs, kindCount)).Append(" -> ").Append(RecipeSide(r.Outputs, kindCount));
+        if (r.Width != 1)
+            sb.Append(' ').Append(r.Width);
+        foreach (var g in r.Gates)
+            sb.Append(" ?").Append(Gate(g));
+        if (r.Spare && r.Recruit is not null)
+            foreach (var g in r.Recruit)
+                sb.Append(" ^").Append(Gate(g));
+        if (r.Spare && r.Active)
+            sb.Append(" +");
+        return sb.ToString();
+    }
+
+    private static bool IsAtomKind(char c) => "nmpoqftbdgrsxz".Contains(c);
 
     public static bool TryParseAtom(string token, out char kind, out int index)
     {
@@ -388,6 +522,17 @@ public static class VesselText
             mark = new VesselMark(VesselMarkKind.Path, pathCell: cell);
             return true;
         }
+        if (t[0] == "in")
+        {
+            if (t.Count != 3 || !TryParseNonNegative(t[1], out var subject) || !TryParseNonNegative(t[2], out var region))
+            {
+                refusal = $"bad membership landmark '{string.Join(' ', t)}' (expected in <cell> <region>)";
+                refusalKind = VesselStructuralRefusalKind.Structural;
+                return false;
+            }
+            mark = new VesselMark(VesselMarkKind.InRegion, pathCell: subject) { RegionCell = region };
+            return true;
+        }
         if (t[0].StartsWith('{'))
         {
             if (t.Count != 1 || !t[0].EndsWith('}') || !TryParseSet(t[0], out var sup, out refusal))
@@ -447,6 +592,9 @@ public static class VesselText
 
     private static string Set(int mask) => string.Join(",", VesselWords.Words(mask).Select(VesselWords.Glyph));
 
+    private static string HoldSuffix(VesselMachine m, int cell) =>
+        m.Holds.TryGetValue(cell, out var id) ? $" ^{id}" : "";
+
     private static string Gate(VesselGate g) => $"{g.Ref}{(g.Certain ? ":" : "~")}{Set(g.Mask)}";
 
     /// <summary>One machine as VESSEL-3/VESSEL-4 lines, without the <c>V</c>/<c>T</c> header.
@@ -484,16 +632,16 @@ public static class VesselText
                     sb.Append(list[pi].Id);
                     if (m.KindCount > 1) sb.Append('#').Append(list[pi].Kind);
                 }
-                sb.Append("]\n");
+                sb.Append(']').Append(HoldSuffix(m, i)).Append('\n');
             }
             else if (m.KindCount > 1)
             {
                 var vec = m.GetInitialVec(i);
-                sb.Append($"C {m.Cap[i]} ").Append(string.Join(",", vec)).Append('\n');
+                sb.Append($"C {m.Cap[i]} ").Append(string.Join(",", vec)).Append(HoldSuffix(m, i)).Append('\n');
             }
             else
             {
-                sb.Append($"C {m.Cap[i]} {m.InitialN[i]}\n");
+                sb.Append($"C {m.Cap[i]} {m.InitialN[i]}").Append(HoldSuffix(m, i)).Append('\n');
             }
         }
         foreach (var (a, b) in m.Pins)
@@ -525,6 +673,9 @@ public static class VesselText
                 case VesselMarkKind.Path:
                     sb.Append($"L @{mk.PathCell}\n");
                     break;
+                case VesselMarkKind.InRegion:
+                    sb.Append($"L in {mk.PathCell} {mk.RegionCell}\n");
+                    break;
                 case VesselMarkKind.Open:
                     sb.Append("L {").Append(mk.Support == VesselWords.AllMask ? "" : Set(mk.Support)).Append("}\n");
                     break;
@@ -548,8 +699,19 @@ public static class VesselText
             sb.Append($"G {g.Ref} {Set(g.Want)}\n");
         if (m.Port.Count > 0)
             sb.Append("O ").Append(string.Join(" ", m.Port.Select(r => r.ToString()))).Append('\n');
-        foreach (var k in m.Sockets)
-            sb.Append("K ").Append(k).Append('\n');
+        foreach (var r in m.Recipes)
+        {
+            var head = r.Spare ? "R~ " : (r.Active ? "R " : "R! ");
+            sb.Append(head).Append(WriteRecipe(r, m.KindCount)).Append('\n');
+        }
+        for (var j = 0; j < m.Sockets.Count; j++)
+        {
+            sb.Append("K ").Append(m.Sockets[j]);
+            if (m.SocketGates.TryGetValue(j, out var vgates))
+                foreach (var g in vgates)
+                    sb.Append(" ?").Append(Gate(g));
+            sb.Append('\n');
+        }
         return sb.ToString();
     }
 
@@ -558,8 +720,9 @@ public static class VesselText
     {
         var list = machines as IReadOnlyList<VesselMachine> ?? machines.ToList();
         var isV3 = list.All(m => m.IsPlainV3);
+        var isV5 = list.Any(m => m.UsesV5);
         var sb = new StringBuilder();
-        sb.Append(isV3 ? "V 3\n" : "V 4\n").Append($"T {ticks}\n");
+        sb.Append(isV3 ? "V 3\n" : isV5 ? "V 5\n" : "V 4\n").Append($"T {ticks}\n");
         foreach (var m in list)
             sb.Append(WriteMachine(m));
         return sb.ToString();
